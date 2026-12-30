@@ -22,6 +22,10 @@ final class Socks5Router {
     var proxyDomains: [String] = []
     /// 名单域名解析出来的 IP（内部已用 IP 表示，命中就照旧走服务器）
     var proxyIPs: Set<String> = []
+    /// IP → 域名反查表：发给服务器时用域名而不是裸 IP。
+    /// App 侧的账号验证就是用域名发 CONNECT 的（已验证服务器接受），
+    /// 隧道里如果发裸 IP，服务器可能按规则直接拒，表现就是「验证能过、网页打不开」。
+    var domainMap: [String: String] = [:]
 
     private var listenFD: Int32 = -1
     private(set) var running = false
@@ -565,14 +569,21 @@ final class Socks5Router {
         }
 
         var req: [UInt8] = [0x05, 0x01, 0x00]
-        if isIPv4 {
+        // 目标能反查出域名就用域名（和 App 侧验证一模一样的发法），否则才发裸 IP
+        var sendHost = host
+        var sendAsIP = isIPv4
+        if isIPv4, let d = domainMap[host], !d.isEmpty {
+            sendHost = d
+            sendAsIP = false
+        }
+        if sendAsIP {
             req.append(0x01)
             req.append(UInt8((ipv4 >> 0) & 0xff))
             req.append(UInt8((ipv4 >> 8) & 0xff))
             req.append(UInt8((ipv4 >> 16) & 0xff))
             req.append(UInt8((ipv4 >> 24) & 0xff))
         } else {
-            let hb = Array(host.utf8)
+            let hb = Array(sendHost.utf8)
             req.append(0x03); req.append(UInt8(min(hb.count, 255))); req.append(contentsOf: hb.prefix(255))
         }
         req.append(UInt8(port >> 8)); req.append(UInt8(port & 0xff))
