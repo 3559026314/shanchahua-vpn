@@ -133,6 +133,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         TunnelLog.clear()
+        TunnelLog.prepareLogFiles()
         TunnelLog.add("startTunnel host=\(socksHost):\(socksPort) blockV6=\(blockV6)")
         refreshRoutes(force: true)
 
@@ -420,10 +421,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           max-session-count: 768
           connect-timeout: 5000
           read-write-timeout: 60000
-          log-file: stderr
-          log-level: error
+          log-file: \(TunnelLog.hevPath)
+          log-level: info
           limit-nofile: 65535
         """
+
+        TunnelLog.add("hev 启动 配置下发 port=\(lp) log=\(TunnelLog.hevPath)")
+        router.selfTest()
 
         hevExitInfo = "启动中…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
