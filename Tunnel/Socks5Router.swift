@@ -281,30 +281,59 @@ final class Socks5Router {
         return soErr == 0
     }
 
-    /// 挑出口网卡：逐个物理网卡实连 www.baidu.com:443，谁通选谁；都不通 egressIf = 0
+    /// 取出口网卡：只读网卡列表，不做任何网络实测。
+    /// 这里绝对不能跑真连探测 —— 探测要 2.5 秒×多目标，会把每条连接都拖过
+    /// hev 的 connect-timeout，表现就是“连上以后整机啥都不通”。
     private func ensureEgress(force: Bool = false) {
         egressLock.lock()
         defer { egressLock.unlock() }
-        if !force && egressPicked { return }
-        if force && egressPicked && Date().timeIntervalSince(lastEgressPick) < 3 { return }
+        if force { egressPicked = false }
+        if egressPicked { return }
+        let cands = Socks5Router.physicalCandidates()
+        if let first = cands.first {
+            egressIf = first.0
+            var n = "\(first.1)#\(first.0)"
+            if cands.count > 1 {
+                n += " 备选:" + cands.dropFirst().map { "\($0.1)#\($0.0)" }.joined(separator: ",")
+            }
+            egressName = n
+        } else {
+            egressIf = 0
+            egressName = "无物理网卡"
+        }
+        egressPicked = true
+        lastEgressPick = Date()
+    }
+
+    /// 只在自检里用的实测：逐张网卡真连一次，命中就换用它（后台跑，不挡连接）
+    private func probeEgress() {
         var probeHost = "223.5.5.5"
         if let ip = PacketTunnelProvider.resolveLocal("www.baidu.com").first { probeHost = ip }
-        var targets: [(String, UInt16)] = [(probeHost, 443), ("223.5.5.5", 443), ("114.114.114.114", 53)]
+        let targets: [(String, UInt16)] = [(probeHost, 443), ("223.5.5.5", 443), ("114.114.114.114", 53)]
         var chosen: Int32 = 0
         var chosenName = "无"
         var notes: [String] = []
         for (idx, name) in Socks5Router.physicalCandidates() {
             var ok = false
-            for (h, pt) in targets {
-                if Socks5Router.tcpProbe(host: h, port: pt, ifIndex: idx) { ok = true; break }
+            for (h, pt) in targets where !ok {
+                ok = Socks5Router.tcpProbe(host: h, port: pt, ifIndex: idx)
             }
             notes.append("\(name)#\(idx)=\(ok ? "通" : "断")")
             if ok && chosen == 0 { chosen = idx; chosenName = name }
         }
-        egressIf = chosen
-        egressName = "\(chosenName)#\(chosen) [" + (notes.isEmpty ? "无物理网卡" : notes.joined(separator: " ")) + "]"
+        egressLock.lock()
+        let curName = egressName
+        let detail = notes.isEmpty ? "无物理网卡" : notes.joined(separator: " ")
+        if chosen > 0 {
+            egressIf = chosen
+            egressName = "\(chosenName)#\(chosen) " + detail
+        } else {
+            egressName = curName + " [实测全断: " + detail + "]"
+        }
         egressPicked = true
         lastEgressPick = Date()
+        egressLock.unlock()
+        TunnelLog.add("自检 实测出口: \(egressInfo())")
     }
 
     func egressInfo() -> String {
@@ -335,8 +364,7 @@ final class Socks5Router {
             let unbound = Socks5Router.tcpProbe(host: ip, port: 443, ifIndex: 0)
             TunnelLog.add("自检 不绑网卡 连 \(ip):443 -> \(unbound ? "通" : "断")")
 
-            self.ensureEgress(force: true)
-            TunnelLog.add("自检 选定出口: \(self.egressInfo())")
+            self.probeEgress()
 
             // 上游服务器 TCP + SOCKS5 握手
             let fd = self.connectAny(host: self.upstreamHost, port: self.upstreamPort, preferBound: false)
@@ -420,23 +448,15 @@ final class Socks5Router {
         ensureEgress()
         let bound = egressIf
 
-        let order: [Int32] = preferBound ? [bound, 0] : [0, bound]
-        for ifIdx in order {
+        var tries: [Int32] = [order[0]]
+        if order[1] != order[0] { tries.append(order[1]) }
+        for ifIdx in tries {
             var p: UnsafeMutablePointer<addrinfo>? = first
-            while let cur = p {
+            var used = 0
+            while let cur = p, used < 2 {
+                used += 1
                 if let fd = tryConnect(cur, boundIf: ifIdx) { lastConnectErr = 0; return fd }
                 p = cur.pointee.ai_next
-            }
-            if ifIdx > 0 && ifIdx == bound {
-                // 绑网卡这条路不通：重新实测挑一次，换网卡再试
-                ensureEgress(force: true)
-                if egressIf > 0 && egressIf != bound {
-                    var q: UnsafeMutablePointer<addrinfo>? = first
-                    while let cur = q {
-                        if let fd = tryConnect(cur, boundIf: egressIf) { lastConnectErr = 0; return fd }
-                        q = cur.pointee.ai_next
-                    }
-                }
             }
         }
         return -1
@@ -457,7 +477,7 @@ final class Socks5Router {
         var lastErr: Int32 = rc == 0 ? 0 : errno
         if !ok && lastErr == EINPROGRESS {
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let pr = poll(&pfd, 1, 5000)
+            let pr = poll(&pfd, 1, 3500)
             if pr > 0 {
                 var soErr: Int32 = 0
                 var sl = socklen_t(MemoryLayout<Int32>.size)
