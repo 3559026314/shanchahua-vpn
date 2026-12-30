@@ -42,6 +42,7 @@ final class Socks5Router {
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
             var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = candidate.bigEndian
             addr.sin_addr.s_addr = inet_addr("127.0.0.1")
