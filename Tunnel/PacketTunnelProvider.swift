@@ -368,7 +368,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         router.proxyDomains = doms
 
         let lp = router.start()
-        if lp == 0 { NSLog("Socks5Router 起不来") }
+        if lp == 0 {
+            NSLog("Socks5Router 起不来，断开 VPN")
+            cancelTunnelWithError(nil)
+            return
+        }
         NSLog("Socks5Router 监听 127.0.0.1:\(lp)")
 
         let cfg = """
@@ -390,9 +394,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           limit-nofile: 65535
         """
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let t0 = Date()
             let code = Socks5Tunnel.run(withConfig: .string(content: cfg))
-            NSLog("hev 退出 code=\(code)")
+            let dt = Date().timeIntervalSince(t0)
+            NSLog("hev 退出 code=\(code) 运行 \(Int(dt))s")
+            // 引擎没起来（拿不到 utun fd / 配置被拒）就立刻断掉 VPN，
+            // 否则全量接管会变成“连着但没有网”，用户连网页都打不开。
+            if code != 0 && dt < 10 { self?.cancelTunnelWithError(nil) }
         }
     }
 
