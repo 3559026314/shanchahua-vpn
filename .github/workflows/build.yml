@@ -1,0 +1,288 @@
+name: Build IPA
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: "是否带 Apple 证书构建（需要 Secrets；TrollStore 走默认的 ldid 伪签名即可）"
+        type: boolean
+        default: false
+
+jobs:
+  # ---------- TrollStore 用：编译 + ldid 伪签名（带 Network Extension 权限） ----------
+  trollstore-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen & ldid
+        run: |
+          brew install xcodegen
+          if ! command -v ldid >/dev/null 2>&1; then brew install ldid || true; fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            echo "brew ldid 不可用，尝试下载二进制"
+            curl -fL -o "$RUNNER_TEMP/ldid" "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64" || true
+            chmod +x "$RUNNER_TEMP/ldid" || true
+            export PATH="$RUNNER_TEMP:$PATH"
+          fi
+          ldid -h 2>&1 | head -3 || echo "ldid 仍未就绪"
+
+      - name: Fetch bundled presets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          mkdir -p presets_tmp App/Resources
+          if gh release download presets-v1 --repo "${{ github.repository }}" --dir presets_tmp --clobber 2>/dev/null; then
+            for k in green purple active; do
+              unzip -o -q "presets_tmp/$k.imazingapp" -d "presets_tmp/$k"
+            done
+            P=Container/Documents/ShadowTrackerExtra/Saved
+            cp "presets_tmp/green/$P/Paks/game_patch_1.39.13.16290.pak"  App/Resources/green_16290.pak
+            cp "presets_tmp/green/$P/Paks/game_patch_1.39.13.16370.pak"  App/Resources/green_16370.pak
+            cp "presets_tmp/purple/$P/Paks/game_patch_1.39.13.16290.pak" App/Resources/purple_16290.pak
+            cp "presets_tmp/purple/$P/Paks/game_patch_1.39.13.16370.pak" App/Resources/purple_16370.pak
+            cp "presets_tmp/active/$P/SaveGames/Active.sav" App/Resources/active_Active.sav
+            cp "presets_tmp/active/$P/SaveGames/Cached.sav" App/Resources/active_Cached.sav
+            if [ -f "presets_tmp/fresh_16390.pak" ]; then
+              cp "presets_tmp/fresh_16390.pak" App/Resources/fresh_16390.pak
+            fi
+            echo "== 内置资源 =="
+            ls -lh App/Resources
+            rm -rf presets_tmp
+          else
+            echo "!! 没取到 presets-v1 资源，这版不带内置 pak"
+          fi
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (no signing)
+        run: |
+          xcodebuild -project ShanChaHua.xcodeproj -scheme ShanChaHua \
+            -configuration Release -sdk iphoneos -destination "generic/platform=iOS" \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: ldid sign + package IPA
+        run: |
+          set -e
+          APP="build/dd/Build/Products/Release-iphoneos/ShanChaHua.app"
+          test -d "$APP"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+
+          MAIN="build/Payload/ShanChaHua.app/ShanChaHua"
+          EXE="build/Payload/ShanChaHua.app/PlugIns/ShanChaHuaTunnel.appex/ShanChaHuaTunnel"
+
+          echo "== 主程序 =="
+          chmod +x "$MAIN"
+          ldid -S"App/App.entitlements" "$MAIN"
+          ldid -e "$MAIN"
+
+          echo "== 扩展 =="
+          test -f "$EXE" || { echo "扩展二进制不存在，构建没把 appex 塞进去"; exit 1; }
+          chmod +x "$EXE"
+          ldid -S"Tunnel/Tunnel.entitlements" "$EXE"
+          ldid -e "$EXE"
+
+          # 清掉 Xcode 可能残留的签名目录，避免 TrollStore 误判
+          rm -rf build/Payload/ShanChaHua.app/_CodeSignature
+          rm -rf build/Payload/ShanChaHua.app/PlugIns/ShanChaHuaTunnel.appex/_CodeSignature
+
+          ditto -c -k --sequesterRsrc --keepParent build/Payload "build/山茶花-unsigned.ipa"
+          ls -lh build/
+
+      - name: Verify bundle
+        run: |
+          set -e
+          IPA="build/山茶花-unsigned.ipa"
+          ls -lh "$IPA"
+          mkdir -p vfy
+          unzip -o -q "$IPA" -d vfy
+          APPDIR="vfy/Payload/ShanChaHua.app"
+          echo "== 包内资源 =="
+          for f in green_16290.pak green_16370.pak purple_16290.pak purple_16370.pak active_Active.sav active_Cached.sav fresh_16390.pak sxm666.cer; do
+            if [ -f "$APPDIR/$f" ]; then echo "OK   $f $(du -h "$APPDIR/$f" | cut -f1)"; else echo "MISS $f"; fi
+          done
+          echo "== 体积 =="
+          du -sh "$APPDIR"
+          echo "== entitlements(主程序) =="
+          ldid -e build/Payload/ShanChaHua.app/ShanChaHua | grep -E "key|true|string" | head -30
+          rm -rf vfy
+
+      - name: Thin app (without presets, for local repack)
+        run: |
+          set -e
+          rm -rf thin && mkdir -p thin/Payload
+          cp -R build/Payload/ShanChaHua.app thin/Payload/
+          rm -f thin/Payload/ShanChaHua.app/*.pak thin/Payload/ShanChaHua.app/*.sav
+          (cd thin && zip -q -r -y ../thin-app.zip Payload)
+          ls -lh thin-app.zip
+
+      - name: Publish build output to release (artifact 配额已满，改走 release 资产)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG=build-latest
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "${{ github.repository }}" -t "build-latest" -n "最新构建产物（自动覆盖）" || true
+          gh release upload "$TAG" thin-app.zip "build/山茶花-unsigned.ipa" --repo "${{ github.repository }}" --clobber
+          echo "release asset uploaded"
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: thin-app
+          path: thin-app.zip
+          if-no-files-found: error
+
+  # ---------- 纯注入版：不带 Tunnel 扩展，免费 Apple ID 也能签 ----------
+  inject-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen & ldid
+        run: |
+          brew install xcodegen
+          if ! command -v ldid >/dev/null 2>&1; then brew install ldid || true; fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            curl -fL -o "$RUNNER_TEMP/ldid" "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64" || true
+            chmod +x "$RUNNER_TEMP/ldid" || true
+            export PATH="$RUNNER_TEMP:$PATH"
+          fi
+
+      - name: Fetch bundled presets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          mkdir -p presets_tmp App/Resources
+          if gh release download presets-v1 --repo "${{ github.repository }}" --dir presets_tmp --clobber 2>/dev/null; then
+            for k in green purple active; do
+              unzip -o -q "presets_tmp/$k.imazingapp" -d "presets_tmp/$k"
+            done
+            P=Container/Documents/ShadowTrackerExtra/Saved
+            cp "presets_tmp/green/$P/Paks/game_patch_1.39.13.16290.pak"  App/Resources/green_16290.pak
+            cp "presets_tmp/green/$P/Paks/game_patch_1.39.13.16370.pak"  App/Resources/green_16370.pak
+            cp "presets_tmp/purple/$P/Paks/game_patch_1.39.13.16290.pak" App/Resources/purple_16290.pak
+            cp "presets_tmp/purple/$P/Paks/game_patch_1.39.13.16370.pak" App/Resources/purple_16370.pak
+            cp "presets_tmp/active/$P/SaveGames/Active.sav" App/Resources/active_Active.sav
+            cp "presets_tmp/active/$P/SaveGames/Cached.sav" App/Resources/active_Cached.sav
+            if [ -f "presets_tmp/fresh_16390.pak" ]; then
+              cp "presets_tmp/fresh_16390.pak" App/Resources/fresh_16390.pak
+            fi
+            ls -lh App/Resources
+            rm -rf presets_tmp
+          else
+            echo "!! 没取到 presets-v1 资源"
+          fi
+
+      - name: Generate Xcode project (inject only)
+        run: xcodegen generate --spec project-inject.yml
+
+      - name: Build (no signing)
+        run: |
+          xcodebuild -project ShanChaHuaInject.xcodeproj -scheme ShanChaHuaInject \
+            -configuration Release -sdk iphoneos -destination "generic/platform=iOS" \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: ldid sign + package (inject only)
+        run: |
+          set -e
+          APP="build/dd/Build/Products/Release-iphoneos/ShanChaHuaInject.app"
+          test -d "$APP"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 山茶花注入" "$APP/Info.plist" || true
+          touch "$APP/nopvn"
+          rm -rf build/Payload-inject
+          mkdir -p build/Payload-inject
+          cp -R "$APP" build/Payload-inject/ShanChaHuaInject.app
+          MAIN="build/Payload-inject/ShanChaHuaInject.app/ShanChaHuaInject"
+          chmod +x "$MAIN"
+          ldid -S"App/App-inject.entitlements" "$MAIN"
+          ldid -e "$MAIN"
+          rm -rf build/Payload-inject/ShanChaHuaInject.app/_CodeSignature
+          ditto -c -k --sequesterRsrc --keepParent build/Payload-inject "build/山茶花-注入版-unsigned.ipa"
+          ls -lh build/
+
+      - name: Thin app (inject, for local repack)
+        run: |
+          set -e
+          rm -rf thin-inject && mkdir -p thin-inject/Payload
+          cp -R build/Payload-inject/ShanChaHuaInject.app thin-inject/Payload/
+          rm -f thin-inject/Payload/ShanChaHuaInject.app/*.pak thin-inject/Payload/ShanChaHuaInject.app/*.sav
+          (cd thin-inject && zip -q -r -y ../thin-app-inject.zip Payload)
+          ls -lh thin-app-inject.zip
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: thin-app-inject
+          path: thin-app-inject.zip
+          if-no-files-found: error
+
+  # ---------- 路线 B：Apple 付费开发者账号，直接出可安装的 ipa ----------
+  signed-ipa:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.sign }}
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      # Secrets: CERT_P12_BASE64 / CERT_PASSWORD / PROFILE_APP_BASE64 / PROFILE_TUNNEL_BASE64 / TEAM_ID / KEYCHAIN_PASSWORD
+      - name: Import certificate & provisioning profiles
+        env:
+          CERT_P12: ${{ secrets.CERT_P12_BASE64 }}
+          CERT_PWD: ${{ secrets.CERT_PASSWORD }}
+          P_APP: ${{ secrets.PROFILE_APP_BASE64 }}
+          P_TUN: ${{ secrets.PROFILE_TUNNEL_BASE64 }}
+          KC_PWD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$CERT_P12" | base64 -d  > cert.p12
+          echo "$P_APP"    | base64 -d  > app.mobileprovision
+          echo "$P_TUN"    | base64 -d  > tunnel.mobileprovision
+          cp app.mobileprovision tunnel.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/
+          security create-keychain -p "$KC_PWD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KC_PWD" build.keychain
+          security list-keychains -d user -s build.keychain $(security list-keychains -d user | tr -d '"')
+          security import cert.p12 -k build.keychain -P "$CERT_PWD" -A
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PWD" build.keychain
+
+      - name: Archive & export IPA
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+        run: |
+          mkdir -p build
+          sed "s/YOUR_TEAM_ID/$TEAM_ID/g" exportOptions.plist > build/exportOptions.plist
+          xcodebuild -project ShanChaHua.xcodeproj -scheme ShanChaHua \
+            -configuration Release -sdk iphoneos -destination "generic/platform=iOS" \
+            -archivePath build/ShanChaHua.xcarchive archive \
+            -allowProvisioningUpdates DEVELOPMENT_TEAM="$TEAM_ID"
+          xcodebuild -exportArchive \
+            -archivePath build/ShanChaHua.xcarchive \
+            -exportOptionsPlist build/exportOptions.plist \
+            -exportPath build/ipa \
+            -allowProvisioningUpdates
+          ls -lh build/ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 山茶花-signed-ipa
+          path: build/ipa/*.ipa
+          if-no-files-found: error
