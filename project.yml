@@ -5,6 +5,11 @@ options:
     iOS: "15.0"
   createIntermediateGroups: true
 
+packages:
+  Tun2SocksKit:
+    url: https://github.com/EbrahimTahernejad/Tun2SocksKit
+    from: 5.20.0
+
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -49,6 +54,8 @@ targets:
         PRODUCT_NAME: ShanChaHuaTunnel
         INFOPLIST_FILE: Tunnel/Info.plist
         CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel.entitlements
+    dependencies:
+      - package: Tun2SocksKit
 
 schemes:
   ShanChaHua:
