@@ -96,6 +96,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var blockV6 = true
     /// 引擎运行结果摘要（诊断用）
     private var hevExitInfo = "未启动"
+    /// 直连自测结果（诊断用）
+    private var probeInfo = "直连自测: 未跑"
+
+    private func runDirectProbe() {
+        guard probeInfo == "直连自测: 未跑" else { return }
+        probeInfo = "直连自测: 跑中"
+        DispatchQueue.global().async { [weak self] in
+            let ips = PacketTunnelProvider.resolveLocal("www.baidu.com")
+            guard let ip = ips.first else {
+                DispatchQueue.main.async { self?.probeInfo = "直连自测: 域名解析空" }
+                return
+            }
+            let t0 = Date()
+            let fd = Socks5Router.shared.probeDirect(host: ip, port: 443)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let txt = fd >= 0 ? "直连自测: \(ip):443 通 \(ms)ms"
+                              : "直连自测: \(ip):443 不通 err=\(Socks5Router.shared.lastConnectErr) \(ms)ms"
+            DispatchQueue.main.async { self?.probeInfo = txt }
+        }
+    }
 
     // MARK: - 生命周期
 
@@ -173,8 +193,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let relayCount = relays.count
             relaysLock.unlock()
             let fdNow = HevTunnel.findFD()
+            runDirectProbe()
             let dbg = UserDefaults(suiteName: TunnelLog.suite)?.string(forKey: TunnelLog.key) ?? ""
-            let head = "探测: utunFd=\(fdNow) 本地端口=\(Socks5Router.shared.port) 路由线程=\(Socks5Router.shared.running) 引擎=\(hevExitInfo)\n"
+            let head = "探测: utunFd=\(fdNow) 本地端口=\(Socks5Router.shared.port) 路由线程=\(Socks5Router.shared.running) 引擎=\(hevExitInfo)\n\(probeInfo) · \(Socks5Router.shared.statLine())\n"
             let mid = dbg.isEmpty ? "共享日志: 空\n" : "日志:\n\(dbg)\n"
             let text = head + mid + "收进隧道的 IP \(count) 个 · 域名反查 \(hosts) 条 · 本次活动连接 \(relayCount) 路 · 丢弃 UDP \(udpDropped)\n最近被代理：" + (recent.isEmpty ? "暂无" : recent.joined(separator: " | "))
             completionHandler?(text.data(using: .utf8))
