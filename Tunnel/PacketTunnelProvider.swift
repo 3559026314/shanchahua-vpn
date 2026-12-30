@@ -30,6 +30,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 按端口分流：这些目的端口即使不在域名名单里也走代理（对应大厅配置的 DST-PORT,17500,PROXY）
     static let proxyPorts: Set<UInt16> = [17500]
 
+    /// 隧道内使用的 DNS：全部从隧道排除（直连查询）。多备几个，避免某一家在海外不通时整机解析全废。
+    static let dnsServers: [String] = ["223.5.5.5", "119.29.29.29", "8.8.8.8", "1.1.1.1"]
+
     /// 17500 用的目标段：iOS 的路由只能按 IP 段匹配，没法只写「端口 17500」，
     /// 所以把 Charles 里 17500 出现过的段合并成几个大块；目标 IP 再换，只要还在这几家
     /// 运营商的地址块里就能命中。块内非 17500 的端口照样本机直连，不影响别的流量。
@@ -367,8 +370,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 端口判断在 Socks5Router 里做，系统路由这一层不需要（也没法）写端口。
         v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "0.0.0.0")]
         var excluded = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
-        // DNS 服务器直连，解析不经过隧道
-        for dns in ["223.5.5.5", "119.29.29.29"] {
+        // DNS 服务器直连，解析不经过隧道（多备几个，海外网络下阿里/DNSPod 经常慢或不通）
+        let dnsServers = PacketTunnelProvider.dnsServers
+        for dns in dnsServers {
             excluded.append(NEIPv4Route(destinationAddress: dns, subnetMask: "255.255.255.255"))
         }
         // tun-excluded-routes（照小火箭配置）：局域网与保留段不进隧道
@@ -395,7 +399,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         // DNS 固定成公共 IPv4 服务器，并已从隧道排除：
         // 解析完全走系统原生，杜绝「接管后 DNS 转发出错导致整机断网」
-        settings.dnsSettings = NEDNSSettings(servers: ["223.5.5.5", "119.29.29.29"])
+        settings.dnsSettings = NEDNSSettings(servers: dnsServers)
         settings.mtu = 1400
         return settings
     }
@@ -452,8 +456,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           max-session-count: 768
           connect-timeout: 9000
           read-write-timeout: 60000
-          log-file: \(hevLog)
-          log-level: info
+          log-file: stderr
+          log-level: error
           limit-nofile: 65535
         """
 
