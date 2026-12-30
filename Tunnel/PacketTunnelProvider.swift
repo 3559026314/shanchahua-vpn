@@ -1,6 +1,7 @@
-﻿import Foundation
+import Foundation
 import NetworkExtension
 import Darwin
+import Tun2SocksKit
 
 /// 分流隧道（纯 TCP 转发，不做任何 TLS/SSL 拦截）：
 /// 1. 系统 DNS 本地解析名单域名 → 只把这些 IP 的路由收进隧道，其余流量完全不进隧道；
@@ -122,7 +123,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         guard let self = self else { completionHandler(err2); return }
                         if let err2 = err2 { completionHandler(err2); return }
                         self.running = true
-                        self.readLoop()
+                        self.startHev()
                         self.startRefreshTimer()
                         completionHandler(nil)
                     }
@@ -132,7 +133,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             self.running = true
-            self.readLoop()
+            self.startHev()
             self.startRefreshTimer()
             completionHandler(nil)
         }
@@ -142,6 +143,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         running = false
         refreshTimer?.cancel()
         refreshTimer = nil
+        Socks5Tunnel.quit()
+        Socks5Router.shared.stop()
         relaysLock.lock()
         let all = Array(relays.values)
         relays.removeAll()
@@ -248,8 +251,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         routeLock.unlock()
 
+        // 名单域名的解析结果同步给路由器：这些 IP 照旧走服务器（域名在这层已经变成 IP）
+        Socks5Router.shared.proxyIPs = Set(merged)
+
         guard force || changed else { return }
-        if !force { setTunnelNetworkSettings(buildSettings()) { _ in } }
+        // 全量接管后路由不再需要变化，避免重复 setTunnelNetworkSettings 打扰 hev 的 fd
     }
 
     /// 这个目标 IP 属于名单里的哪个域名（发给服务器用域名，服务器自己解析）
@@ -293,18 +299,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         routeLock.lock()
         let ips = routed
         routeLock.unlock()
+        _ = ips
 
-        var routes = ips.map { NEIPv4Route(destinationAddress: $0, subnetMask: "255.255.255.255") }
-        // 百度网段整段兜底（不依赖每台手机的 DNS 结果）
-        for cidr in PacketTunnelProvider.bulkRoutes {
-            let seg = cidr.split(separator: "/")
-            guard seg.count == 2, let prefix = Int(seg[1]) else { continue }
-            routes.append(NEIPv4Route(destinationAddress: String(seg[0]),
-                                      subnetMask: PacketTunnelProvider.mask(for: prefix)))
-        }
-        // 只接管规则命中的 IP（域名解析结果 + 17500 目标网段）：
-        // 名单外流量根本不进隧道，系统原生直连，游戏和其他 App 完全不受影响。
-        v4.includedRoutes = routes
+        // 全量接管 IPv4：所有连接都进 lwIP，由端口规则决定走服务器还是直连。
+        // 端口判断在 Socks5Router 里做，系统路由这一层不需要（也没法）写端口。
+        v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "0.0.0.0")]
         var excluded = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
         // DNS 服务器直连，解析不经过隧道
         for dns in ["223.5.5.5", "119.29.29.29"] {
@@ -346,6 +345,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self = self, self.running else { return }
             for p in packets { self.handlePacket(p) }
             self.readLoop()
+        }
+    }
+
+    // MARK: - hev(lwIP) 引擎
+
+    /// 全量接管后由 hev 直接读写 NE 的 utun fd（不再用 packetFlow），
+    /// 所有 TCP/UDP 都会被它交给本地 Socks5Router，端口判断在那里做。
+    private func startHev() {
+        let router = Socks5Router.shared
+        router.upstreamHost = socksHost
+        router.upstreamPort = socksPort
+        router.upstreamUser = socksUser
+        router.upstreamPass = socksPass
+        router.proxyPorts = PacketTunnelProvider.proxyPorts
+        var doms: [String] = []
+        for rule in domains {
+            var d = rule.trimmingCharacters(in: .whitespaces)
+            if d.hasPrefix("*.") { d = String(d.dropFirst(2)) }
+            if !d.isEmpty && !doms.contains(d) { doms.append(d) }
+        }
+        router.proxyDomains = doms
+
+        let lp = router.start()
+        if lp == 0 { NSLog("Socks5Router 起不来") }
+        NSLog("Socks5Router 监听 127.0.0.1:\(lp)")
+
+        let cfg = """
+        tunnel:
+          mtu: 1400
+          icmp: 'off'
+        socks5:
+          port: \(lp)
+          address: 127.0.0.1
+          udp: 'udp'
+        misc:
+          task-stack-size: 24576
+          tcp-buffer-size: 4096
+          max-session-count: 768
+          connect-timeout: 5000
+          read-write-timeout: 60000
+          log-file: stderr
+          log-level: error
+          limit-nofile: 65535
+        """
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let code = Socks5Tunnel.run(withConfig: .string(content: cfg))
+            NSLog("hev 退出 code=\(code)")
         }
     }
 
@@ -1294,3 +1341,4 @@ final class UDPFlowBox {
         self.last = Date()
     }
 }
+
