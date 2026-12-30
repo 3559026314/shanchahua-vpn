@@ -16,8 +16,8 @@ final class Socks5Router {
     var upstreamUser: String = ""
     var upstreamPass: String = ""
 
-    /// 需要走服务器的目的端口
-    var proxyPorts: Set<UInt16> = [17500]
+    /// 需要走服务器的目的端口（当前为空：端口规则整体关闭，见 PacketTunnelProvider）
+    var proxyPorts: Set<UInt16> = []
     /// 需要走服务器的域名（后缀匹配，空表示不额外加）
     var proxyDomains: [String] = []
     /// 名单域名解析出来的 IP（内部已用 IP 表示，命中就照旧走服务器）
