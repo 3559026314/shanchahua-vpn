@@ -49,6 +49,7 @@ targets:
         PRODUCT_NAME: ShanChaHuaTunnel
         INFOPLIST_FILE: Tunnel/Info.plist
         CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Tunnel/Tunnel-Bridging-Header.h
         OTHER_LDFLAGS: "$(inherited) -ObjC"
     dependencies:
       - framework: Vendor/HevSocks5Tunnel.xcframework
