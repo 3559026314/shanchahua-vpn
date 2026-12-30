@@ -145,7 +145,7 @@ final class Socks5Router {
             host = "\(b[0]).\(b[1]).\(b[2]).\(b[3])"
         case 0x03:
             guard let l = readExact(client, 1) else { return }
-            guard let d = readExact(client, Int(l[0])), let s = String(data: d, encoding: .utf8) else { return }
+            guard let d = readExact(client, Int(l[0])), let s = String(bytes: d, encoding: .utf8) else { return }
             host = s
         case 0x04:
             guard let b = readExact(client, 16) else { return }
