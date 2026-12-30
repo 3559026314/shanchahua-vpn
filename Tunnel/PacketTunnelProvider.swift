@@ -110,10 +110,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if let b = cfg["blockv6"] as? String { blockV6 = (b != "0") }
         }
 
+        TunnelLog.clear()
+        TunnelLog.add("startTunnel host=\(socksHost):\(socksPort) blockV6=\(blockV6)")
         refreshRoutes(force: true)
 
         setTunnelNetworkSettings(buildSettings()) { [weak self] err in
             guard let self = self else { completionHandler(err); return }
+            TunnelLog.add("setTunnelNetworkSettings err=\(err.map { "\($0.localizedDescription) code=\((($0 as NSError).code))" } ?? "nil")")
             if let err = err {
                 // 带 IPv6 拦截的设置被系统拒掉（少数运营商 IPv6-only 环境会这样），
                 // 自动降级成“不管 IPv6”再试一次，别让整个 VPN 起不来
@@ -140,6 +143,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        TunnelLog.add("stopTunnel reason=\(reason.rawValue)")
         running = false
         refreshTimer?.cancel()
         refreshTimer = nil
@@ -368,6 +372,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         router.proxyDomains = doms
 
         let lp = router.start()
+        TunnelLog.add("router start port=\(lp)")
         if lp == 0 {
             NSLog("Socks5Router 起不来，断开 VPN")
             cancelTunnelWithError(nil)
@@ -398,6 +403,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let t0 = Date()
             let code = HevTunnel.run(config: cfg)
             let dt = Date().timeIntervalSince(t0)
+            TunnelLog.add("hev exit code=\(code) dt=\(String(format: "%.2f", dt))s fd=\(HevTunnel.lastFD)")
             NSLog("hev 退出 code=\(code) 运行 \(Int(dt))s")
             // 引擎没起来（拿不到 utun fd / 配置被拒）就立刻断掉 VPN，
             // 否则全量接管会变成“连着但没有网”，用户连网页都打不开。
