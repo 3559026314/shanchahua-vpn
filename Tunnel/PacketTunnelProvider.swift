@@ -373,30 +373,42 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         routeLock.lock()
         let ips = routed
         routeLock.unlock()
-        // 只接管名单域名解析出来的那几个 IP（每条 /32）：
-        // 游戏、网页、其它 App 的流量一律不碰，原路走系统自己的路由，和没开 VPN 完全一样。
-        // 这就是小火箭那种「只代理名单流量」的路由形态，不再 0.0.0.0/0 全量接管。
-        var includes: [NEIPv4Route] = []
-        for ip in ips where ip.contains(".") && ip != socksHost {
-            if !includes.contains(where: { $0.destinationAddress == ip }) {
-                includes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
+        _ = ips
+
+        // 回到历史唯一验证「名单域名真能走服务器」的那套路由形态：全量接管 IPv4。
+        // 原因：只接管 /32 名单 IP 时，名单域名的连接在隧道里始终建不起来；
+        // 而全量接管时同一套 hev + 本地垫片 + 上游逻辑是实测通的。
+        // 分流判断还是在 Socks5Router 里做（按域名/IP 名单 → 走服务器，其余 → 直连），
+        // 所以「别的流量」只是经过隧道后立刻按原路直连出去，不会被送去服务器。
+        v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "0.0.0.0")]
+
+        // 上游服务器 + 公共 DNS 从隧道排除：它们必须直连，否则握手自己把自己套死。
+        var excluded = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
+        for dns in PacketTunnelProvider.dnsServers {
+            excluded.append(NEIPv4Route(destinationAddress: dns, subnetMask: "255.255.255.255"))
+        }
+        // 局域网与保留段不进隧道
+        for cidr in ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+                     "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
+                     "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+                     "224.0.0.0/4", "255.255.255.255/32"] {
+            let seg = cidr.split(separator: "/")
+            if seg.count == 2, let prefix = Int(seg[1]) {
+                excluded.append(NEIPv4Route(destinationAddress: String(seg[0]),
+                                            subnetMask: PacketTunnelProvider.mask(for: prefix)))
             }
         }
-        v4.includedRoutes = includes
-        v4.excludedRoutes = []      // 没收的 IP 本来就不进隧道，不用再排除
+        v4.excludedRoutes = excluded
         settings.ipv4Settings = v4
 
-        // IPv6 一律不接管：v6 走系统原生直连。
-        // 17500 那一路是 IPv4（抓包里全是 v4 字面量，101.91/117.185/101.226 等），
-        // 不接管 v6 对游戏没有影响，也不会把有 v6 的网络掐死。
+        // IPv6 一律不接管：v6 走系统原生直连，不掐死有 v6 的网络。
         settings.ipv6Settings = nil
         _ = blockV6
 
-        // DNS 也不动：不下发 dnsSettings，解析继续用 Wi-Fi 自己的 DNS，
-        // 避免「接管 DNS 之后整机解析出错」。
-        settings.dnsSettings = nil
+        // DNS 固定成公共 IPv4 服务器，且已从隧道排除 → 解析走系统原生，不会整机断网。
+        settings.dnsSettings = NEDNSSettings(servers: PacketTunnelProvider.dnsServers)
         settings.mtu = 1400
-        TunnelLog.add("下发路由 \(includes.count) 条（只接管名单 IP，其余一律直连）")
+        TunnelLog.add("下发路由：全量接管 + 排除 \(excluded.count) 条（名单走服务器，其余直连）")
         return settings
     }
 
@@ -449,12 +461,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         socks5:
           port: \(lp)
           address: 127.0.0.1
-          udp: 'off'
+          udp: 'udp'
         misc:
           task-stack-size: 24576
           tcp-buffer-size: 4096
           max-session-count: 768
-          connect-timeout: 9000
+          connect-timeout: 5000
           read-write-timeout: 60000
           log-file: stderr
           log-level: error
@@ -462,11 +474,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         """
 
         TunnelLog.add("hev 启动 配置下发 port=\(lp) log=\(hevLog)")
-        // 自检放到 6 秒后：它会真连多张网卡做探测，紧贴启动跑会占住 CPU 与锁，
-        // 把最先建立的几条连接拖过 hev 的超时。
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6) {
-            router.selfTest()
-        }
 
         hevExitInfo = "启动中…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
