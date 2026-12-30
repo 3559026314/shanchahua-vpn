@@ -448,6 +448,7 @@ final class Socks5Router {
         ensureEgress()
         let bound = egressIf
 
+        let order: [Int32] = preferBound ? [bound, 0] : [0, bound]
         var tries: [Int32] = [order[0]]
         if order[1] != order[0] { tries.append(order[1]) }
         for ifIdx in tries {
