@@ -48,7 +48,7 @@ final class VPNManager: ObservableObject {
                 self.lastError = nil
             }
             if st == .disconnected {
-                let dbg = UserDefaults(suiteName: "group.com.hetaoA.vpn")?.string(forKey: "tunnel_dbg") ?? ""
+                let dbg = VPNManager.readTunnelDebug()
                 if !dbg.isEmpty { self.diagText = "隧道日志：\n" + dbg }
             }
         }
@@ -175,6 +175,10 @@ final class VPNManager: ObservableObject {
         }
         watchdog = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 14, execute: w)
+        // 连接发起后 3.5 秒自动抓一次诊断：连着就问扩展，没连上就读扩展留下的启动日志
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            self?.fetchDiag(retry: false)
+        }
     }
 
     /// 在 App 里直接跟服务器握手，验证「账号密码 + 线路是否真的通」
@@ -249,7 +253,7 @@ final class VPNManager: ObservableObject {
             return
         }
         if status != .connected {
-            let dbg = UserDefaults(suiteName: "group.com.hetaoA.vpn")?.string(forKey: "tunnel_dbg") ?? ""
+            let dbg = VPNManager.readTunnelDebug()
             if !dbg.isEmpty { diagText = "隧道日志：\n" + dbg; return }
         }
         if diagText == nil { diagText = "读取中…" }
@@ -281,6 +285,26 @@ final class VPNManager: ObservableObject {
                 }
             }
         }
+    }
+
+    /// 读扩展留下的启动日志：先看 App Group 共享偏好，读不到就扫扩展容器 tmp 文件
+    static func readTunnelDebug() -> String {
+        if let s = UserDefaults(suiteName: "group.com.hetaoA.vpn")?.string(forKey: "tunnel_dbg"), !s.isEmpty {
+            return s
+        }
+        var out = ""
+        let fm = FileManager.default
+        for base in ["/private/var/mobile/Containers/Data/PluginKitPlugin",
+                     "/private/var/containers/Data/PluginKitPlugin"] {
+            guard let dirs = try? fm.contentsOfDirectory(atPath: base) else { continue }
+            for d in dirs {
+                let p = base + "/" + d + "/tmp/sc_dbg.txt"
+                if let s = try? String(contentsOfFile: p, encoding: .utf8), !s.isEmpty {
+                    out += "[\(d.prefix(8))]\n" + s
+                }
+            }
+        }
+        return out
     }
 
     static func topViewController() -> UIViewController? {
