@@ -28,7 +28,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ]
 
     /// 按端口分流：这些目的端口即使不在域名名单里也走代理（对应大厅配置的 DST-PORT,17500,PROXY）
-    static let proxyPorts: Set<UInt16> = [17500]
+    // 端口规则先整体关掉：它是这轮「游戏进不去」的唯一变量。
+    // 游戏 17500 的流量恢复成和没开 VPN 一样的直连，只保留域名规则。
+    static let proxyPorts: Set<UInt16> = []
 
     /// 隧道内使用的 DNS：全部从隧道排除（直连查询）。多备几个，避免某一家在海外不通时整机解析全废。
     static let dnsServers: [String] = ["223.5.5.5", "119.29.29.29", "8.8.8.8", "1.1.1.1"]
