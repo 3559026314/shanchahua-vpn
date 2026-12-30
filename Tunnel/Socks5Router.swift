@@ -183,6 +183,11 @@ final class Socks5Router {
             var outFD: Int32 = -1
             if viaProxy {
                 outFD = connectUpstream(host: host, port: dport, isIPv4: isIPv4, ipv4: ipv4)
+                if outFD < 0 {
+                    // 服务器这条线没成，绝不能让 App 直接连不上：同一连接退回直连
+                    outFD = connectDirect(host: host, port: dport)
+                    if outFD >= 0 { TunnelLog.add("线路回退直连 ok") }
+                }
             } else {
                 outFD = connectDirect(host: host, port: dport)
                 statLock.lock()
