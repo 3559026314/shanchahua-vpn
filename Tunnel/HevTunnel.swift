@@ -48,8 +48,10 @@ enum HevTunnel {
     static func run(config: String) -> Int32 {
         guard let fd = tunnelFileDescriptor() else { return -1 }
         var bytes = Array(config.utf8)
-        let code = bytes.withUnsafeBufferPointer { buf -> Int32 in
-            hev_socks5_tunnel_main_from_str(buf.baseAddress, UInt32(bytes.count), fd)
+        bytes.append(0)
+        let code = bytes.withUnsafeBufferPointer { (buf: UnsafeBufferPointer<UInt8>) -> Int32 in
+            guard let base = buf.baseAddress else { return -1 }
+            return hev_socks5_tunnel_main_from_str(base, UInt32(bytes.count - 1), fd)
         }
         return code
     }
