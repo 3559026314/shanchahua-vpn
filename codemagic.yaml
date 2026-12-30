@@ -48,12 +48,11 @@ workflows:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build > /tmp/build.log 2>&1
           CODE=$?
-          echo "=== compile errors ==="
-          grep -n "error:" /tmp/build.log | head -40
-          echo "=== context ==="
-          grep -n -A3 -B3 "error:" /tmp/build.log | head -80
-          echo "=== tail ==="
-          tail -20 /tmp/build.log
+          echo "=== build log tail ==="
+          tail -6 /tmp/build.log
+          echo "=== errors begin ==="
+          grep -n "error:" /tmp/build.log | head -30
+          echo "=== errors end ==="
           exit $CODE
 
       - name: ldid sign and package
