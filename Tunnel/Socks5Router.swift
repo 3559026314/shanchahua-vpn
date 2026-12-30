@@ -289,7 +289,9 @@ final class Socks5Router {
             for i in 0..<2 where (fds[i].revents & Int16(POLLIN)) != 0 {
                 let src = i == 0 ? a : b
                 let dst = i == 0 ? b : a
-                let r = recv(src, &buf, buf.count, 0)
+                let r = buf.withUnsafeMutableBytes { p in
+                    recv(src, p.baseAddress, p.count, 0)
+                }
                 if r <= 0 { open = false; break }
                 if writeAll(dst, Array(buf[0..<r])) == false { open = false; break }
             }
@@ -346,9 +348,11 @@ final class Socks5Router {
         while true {
             var src = sockaddr_in()
             var slen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let n = withUnsafeMutablePointer(to: &src) { p in
-                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    recvfrom(ufd, &buf, buf.count, 0, sa, &slen)
+            let n = buf.withUnsafeMutableBytes { p -> Int in
+                withUnsafeMutablePointer(to: &src) { sp in
+                    sp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(ufd, p.baseAddress, p.count, 0, sa, &slen)
+                    }
                 }
             }
             if n <= 0 {
@@ -399,7 +403,9 @@ final class Socks5Router {
                     let payload = Array(data[(off + 2)...])
                     _ = withUnsafePointer(to: &dst) { p in
                         p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                            sendto(ufd, payload, payload.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            payload.withUnsafeBytes { raw in
+                                sendto(ufd, raw.baseAddress, payload.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
                         }
                     }
                     continue
@@ -417,7 +423,9 @@ final class Socks5Router {
             var cu2 = cu
             _ = withUnsafePointer(to: &cu2) { p in
                 p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    sendto(ufd, out, out.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    out.withUnsafeBytes { raw in
+                        sendto(ufd, raw.baseAddress, out.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
                 }
             }
         }
