@@ -1,6 +1,7 @@
 ﻿import Foundation
 import NetworkExtension
 import UIKit
+import Darwin
 
 /// 全局 TUN 模式：用 NETunnelProviderManager 拉起 PacketTunnel 扩展，
 /// 账号密码通过 providerConfiguration 传给扩展。
@@ -62,6 +63,47 @@ final class VPNManager: ObservableObject {
     var host: String { return VPNManager.defaultHost }
     var port: Int { return VPNManager.defaultPort }
 
+    /// App 侧先把名单域名解析成「IP|域名」清单，再交给扩展。
+    /// 扩展进程里的 getaddrinfo 在隧道接管之后很可能解析不出来，那样路由表就是空的，
+    /// 规则域名全部落到直连分支，表现就是“明明配了名单却一点不走服务器”。
+    static func resolveSpec(_ domains: [String], budget: Double = 2.0) -> String {
+        let lock = NSLock()
+        var pairs: [String] = []
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for d in domains {
+                var hints = addrinfo()
+                hints.ai_family = AF_INET
+                hints.ai_socktype = SOCK_STREAM
+                var res: UnsafeMutablePointer<addrinfo>?
+                guard getaddrinfo(d, nil, &hints, &res) == 0, let first = res else { continue }
+                defer { freeaddrinfo(first) }
+                var cur: UnsafeMutablePointer<addrinfo>? = first
+                var got = 0
+                while let p = cur, got < 4 {
+                    got += 1
+                    cur = p.pointee.ai_next
+                    guard p.pointee.ai_family == AF_INET, let sa = p.pointee.ai_addr else { continue }
+                    var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        let s = String(cString: buf)
+                        lock.lock()
+                        if !pairs.contains(s + "|" + d) { pairs.append(s + "|" + d) }
+                        lock.unlock()
+                    }
+                }
+            }
+            group.leave()
+        }
+        _ = group.wait(timeout: .now() + budget)
+        lock.lock()
+        let out = pairs.joined(separator: ",")
+        lock.unlock()
+        return out
+    }
+
     // MARK: - 读取/创建配置
 
     func load(then done: (() -> Void)? = nil) {
@@ -103,6 +145,9 @@ final class VPNManager: ObservableObject {
             "blockv6": blockV6 ? "1" : "0"
         ]
         if !user.isEmpty { cfg["username"] = user }
+        // 名单域名在 App 里先解析好再交给扩展（扩展自己的 DNS 在隧道起来后可能解析不出来）
+        let spec = VPNManager.resolveSpec(VPNManager.defaultDomains)
+        if !spec.isEmpty { cfg["ips"] = spec }
         proto.providerConfiguration = cfg
         proto.username = user
         return proto
