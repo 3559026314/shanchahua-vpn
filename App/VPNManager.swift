@@ -47,6 +47,10 @@ final class VPNManager: ObservableObject {
                 self.watchdog = nil
                 self.lastError = nil
             }
+            if st == .disconnected {
+                let dbg = UserDefaults(suiteName: "group.com.hetaoA.vpn")?.string(forKey: "tunnel_dbg") ?? ""
+                if !dbg.isEmpty { self.diagText = "隧道日志：\n" + dbg }
+            }
         }
         load()
     }
@@ -243,6 +247,10 @@ final class VPNManager: ObservableObject {
         guard let session = manager?.connection as? NETunnelProviderSession else {
             diagText = "隧道还没起来"
             return
+        }
+        if status != .connected {
+            let dbg = UserDefaults(suiteName: "group.com.hetaoA.vpn")?.string(forKey: "tunnel_dbg") ?? ""
+            if !dbg.isEmpty { diagText = "隧道日志：\n" + dbg; return }
         }
         if diagText == nil { diagText = "读取中…" }
         var replied = false
