@@ -407,6 +407,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         NSLog("Socks5Router 监听 127.0.0.1:\(lp)")
 
+        let hevLog = TunnelLog.bestHevLog()
         let cfg = """
         tunnel:
           mtu: 1400
@@ -421,12 +422,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           max-session-count: 768
           connect-timeout: 5000
           read-write-timeout: 60000
-          log-file: \(TunnelLog.hevPath)
+          log-file: \(hevLog)
           log-level: info
           limit-nofile: 65535
         """
 
-        TunnelLog.add("hev 启动 配置下发 port=\(lp) log=\(TunnelLog.hevPath)")
+        TunnelLog.add("hev 启动 配置下发 port=\(lp) log=\(hevLog)")
         router.selfTest()
 
         hevExitInfo = "启动中…"
