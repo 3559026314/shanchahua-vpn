@@ -38,6 +38,12 @@ final class Socks5Router {
     /// 直连诊断计数
     private(set) var directOK = 0
     private(set) var directFail = 0
+    /// 分流计数：收到多少连接、其中走服务器成功/失败多少
+    private(set) var accepted = 0
+    private(set) var proxyOK = 0
+    private(set) var proxyFail = 0
+    /// 开机自检结论（留在内存里，App 一问就能拿到，不靠写文件）
+    private(set) var selfTestLine = "自检还没跑"
     private(set) var lastConnectErr: Int32 = 0
     private var inflightDirect = 0
     private var failLog: [String] = []
@@ -124,6 +130,7 @@ final class Socks5Router {
     private func handle(client: Int32) {
         defer { close(client) }
         setTimeout(client, 30)
+        statLock.lock(); accepted += 1; statLock.unlock()
 
         // 握手：只支持 no-auth / user-pass
         guard let hello = readExact(client, 2), hello[0] == 0x05 else { return }
@@ -183,7 +190,15 @@ final class Socks5Router {
             var outFD: Int32 = -1
             if viaProxy {
                 outFD = connectUpstream(host: host, port: dport, isIPv4: isIPv4, ipv4: ipv4)
-                if outFD < 0 {
+                if outFD >= 0 {
+                    statLock.lock(); proxyOK += 1; statLock.unlock()
+                } else {
+                    statLock.lock()
+                    proxyFail += 1
+                    failLog.insert("代理失败 \(host):\(dport) err=\(lastConnectErr)", at: 0)
+                    if failLog.count > 3 { failLog.removeLast(failLog.count - 3) }
+                    statLock.unlock()
+                    TunnelLog.add("代理失败 \(host):\(dport) err=\(lastConnectErr)")
                     // 服务器这条线没成，绝不能让 App 直接连不上：同一连接退回直连
                     outFD = connectDirect(host: host, port: dport)
                     if outFD >= 0 { TunnelLog.add("线路回退直连 ok") }
@@ -353,56 +368,75 @@ final class Socks5Router {
     func selfTest() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
+            var out: [String] = []
+            func rec(_ s: String) {
+                out.append(s)
+                TunnelLog.add("自检 " + s)
+                self.selfTestLine = out.joined(separator: " · ")
+            }
+
             let cands = Socks5Router.physicalCandidates()
-            TunnelLog.add("自检 物理网卡: " + (cands.isEmpty ? "一个都没有" :
-                cands.map { "\($0.1)#\($0.0)" }.joined(separator: ",")))
+            rec("网卡 " + (cands.isEmpty ? "无" : cands.map { "\($0.1)#\($0.0)" }.joined(separator: ",")))
 
             guard let ip = PacketTunnelProvider.resolveLocal("www.baidu.com").first else {
-                TunnelLog.add("自检 DNS: www.baidu.com 解析失败")
+                rec("DNS 失败(baidu)")
                 return
             }
-            TunnelLog.add("自检 DNS: www.baidu.com -> \(ip)")
+            rec("DNS ok \(ip)")
 
             let unbound = Socks5Router.tcpProbe(host: ip, port: 443, ifIndex: 0)
-            TunnelLog.add("自检 裸socket 连 \(ip):443 -> \(unbound ? "通" : "断")")
+            rec("裸socket \(unbound ? "通" : "断")")
 
-            // 上游服务器 TCP + SOCKS5 握手
+            // 上游服务器 TCP + SOCKS5 握手（这条就是规则流量真正走的路）
             let fd = self.connectAny(host: self.upstreamHost, port: self.upstreamPort, preferBound: false)
             if fd < 0 {
-                TunnelLog.add("自检 上游 \(self.upstreamHost):\(self.upstreamPort) TCP 不通 err=\(self.lastConnectErr)")
+                rec("上游TCP 不通 err=\(self.lastConnectErr)")
             } else {
                 let needAuth = !self.upstreamUser.isEmpty
                 var hello: [UInt8] = [0x05, needAuth ? 0x02 : 0x01]
                 hello.append(needAuth ? 0x02 : 0x00)
                 let wrote = self.writeAll(fd, hello)
-                var res = "写失败"
+                var res = ""
                 if wrote, let r = self.readExact(fd, 2) {
-                    res = "method=\(r[1])"
+                    res = "握手\(r[1])"
                     if r[1] == 0x02 {
                         var ab: [UInt8] = [0x01]
                         let u = Array(self.upstreamUser.utf8), p = Array(self.upstreamPass.utf8)
                         ab.append(UInt8(u.count)); ab.append(contentsOf: u)
                         ab.append(UInt8(p.count)); ab.append(contentsOf: p)
                         if self.writeAll(fd, ab), let ar = self.readExact(fd, 2) {
-                            res += " 认证=" + (ar[1] == 0x00 ? "成功" : "失败(\(ar[1]))")
+                            res += " 认证" + (ar[1] == 0x00 ? "成功" : "败\(ar[1])")
                             if ar[1] == 0 {
                                 var req: [UInt8] = [0x05, 0x01, 0x00, 0x03]
                                 let hb = Array("www.ifeng.com".utf8)
                                 req.append(UInt8(hb.count)); req.append(contentsOf: hb)
                                 req.append(0x00); req.append(0x50)
                                 if self.writeAll(fd, req), let h = self.readExact(fd, 4) {
-                                    res += " CONNECT=" + (h[1] == 0x00 ? "成功" : "拒绝(\(h[1]))")
+                                    res += " CONNECT" + (h[1] == 0x00 ? "成功" : "拒\(h[1])")
                                 } else {
-                                    res += " CONNECT=无应答"
+                                    res += " CONNECT无应答"
                                 }
                             }
                         } else {
                             res += " 认证无应答"
                         }
+                    } else if r[1] != 0x00 {
+                        res += " 方法被拒"
                     }
+                } else {
+                    res = wrote ? "握手无应答" : "握手写失败"
                 }
                 close(fd)
-                TunnelLog.add("自检 上游 \(self.upstreamHost):\(self.upstreamPort) \(res)")
+                rec("上游 \(res)")
+            }
+
+            // 再走一遍生产代码路径，测真实业务端口 443（浏览器打开名单域名就走这条）
+            let fd443 = self.connectUpstream(host: "www.ifeng.com", port: 443, isIPv4: false, ipv4: 0)
+            if fd443 >= 0 {
+                close(fd443)
+                rec("代理443 通")
+            } else {
+                rec("代理443 断 err=\(self.lastConnectErr)")
             }
 
             // 直连（走端口规则外的路径）
@@ -410,7 +444,7 @@ final class Socks5Router {
             let dfd = self.connectAny(host: ip, port: 443, preferBound: true)
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             if dfd >= 0 { close(dfd) }
-            TunnelLog.add("自检 直连 \(ip):443 -> \(dfd >= 0 ? "通" : "不通 err=\(self.lastConnectErr)") \(ms)ms")
+            rec("直连\(dfd >= 0 ? "通" : "断\(self.lastConnectErr)")\(ms)ms")
         }
     }
 
@@ -424,9 +458,10 @@ final class Socks5Router {
     func statLine() -> String {
         statLock.lock()
         let ok = directOK, bad = directFail, log = failLog
+        let acc = accepted, pok = proxyOK, pbad = proxyFail
         statLock.unlock()
         let tail = log.isEmpty ? "" : " [" + log.joined(separator: " | ") + "]"
-        return "直连 成\(ok) 败\(bad)\(tail)"
+        return "进来\(acc)路 · 代理 成\(pok) 败\(pbad) · 直连 成\(ok) 败\(bad)\(tail)"
     }
 
     private func connectDirect(host: String, port: UInt16) -> Int32 {
