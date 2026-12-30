@@ -27,6 +27,17 @@ final class Socks5Router {
     private(set) var running = false
     private(set) var port: UInt16 = 0
 
+    /// 出口物理网卡 ifindex（en*=Wi‑Fi 优先，其次 pdp_ip*=蜂窝）。
+    /// 扩展进程自己建的 socket 默认会被系统再送回本隧道形成死循环，
+    /// 必须用 IP_BOUND_IF 绑到物理网卡，直连才能真正出网。
+    private var egressIf: Int32 = 0
+    /// 直连诊断计数
+    private(set) var directOK = 0
+    private(set) var directFail = 0
+    private(set) var lastConnectErr: Int32 = 0
+    private var failLog: [String] = []
+    private let statLock = NSLock()
+
     // MARK: - 生命周期
 
     @discardableResult
@@ -34,6 +45,7 @@ final class Socks5Router {
         lock.lock()
         defer { lock.unlock() }
         if running { return port }
+        if egressIf == 0 { egressIf = Socks5Router.findEgressInterface() }
 
         for candidate in [preferredPort, 0] {
             let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -168,6 +180,15 @@ final class Socks5Router {
                 outFD = connectUpstream(host: host, port: dport, isIPv4: isIPv4, ipv4: ipv4)
             } else {
                 outFD = connectDirect(host: host, port: dport)
+                statLock.lock()
+                if outFD >= 0 {
+                    directOK += 1
+                } else {
+                    directFail += 1
+                    failLog.insert("\(host):\(dport) err=\(lastConnectErr)", at: 0)
+                    if failLog.count > 3 { failLog.removeLast(failLog.count - 3) }
+                }
+                statLock.unlock()
             }
             guard outFD >= 0 else {
                 _ = writeAll(client, [0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -204,19 +225,90 @@ final class Socks5Router {
 
     // MARK: - 出站
 
+    /// 找物理出口网卡：有 IPv4 的 en*（Wi‑Fi）优先，其次 pdp_ip*（蜂窝）
+    private static func findEgressInterface() -> Int32 {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let base = addrs else { return 0 }
+        defer { freeifaddrs(base) }
+        var wifi: Int32 = 0
+        var cell: Int32 = 0
+        var cur: UnsafeMutablePointer<ifaddrs>? = base
+        while let p = cur {
+            cur = p.pointee.ifa_next
+            let flags = Int32(p.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: p.pointee.ifa_name)
+            let idx = Int32(if_nametoindex(p.pointee.ifa_name))
+            if idx <= 0 { continue }
+            if name.hasPrefix("en") {
+                if wifi == 0 { wifi = idx }
+            } else if name.hasPrefix("pdp_ip") {
+                if cell == 0 { cell = idx }
+            }
+        }
+        return wifi != 0 ? wifi : cell
+    }
+
+    /// 诊断自测：从扩展里直接连一个公网目标，返回 fd（<0 = 失败，错误码在 lastConnectErr）
+    func probeDirect(host: String, port: UInt16) -> Int32 {
+        let fd = connectDirect(host: host, port: port)
+        if fd >= 0 { close(fd) }
+        return fd
+    }
+
+    func statLine() -> String {
+        statLock.lock()
+        let ok = directOK, bad = directFail, log = failLog
+        statLock.unlock()
+        let tail = log.isEmpty ? "" : " [" + log.joined(separator: " | ") + "]"
+        return "直连 成\(ok) 败\(bad)\(tail)"
+    }
+
     private func connectDirect(host: String, port: UInt16) -> Int32 {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         var res: UnsafeMutablePointer<addrinfo>?
         let ps = String(port)
-        guard getaddrinfo(host, ps, &hints, &res) == 0, let first = res else { return -1 }
+        guard getaddrinfo(host, ps, &hints, &res) == 0, let first = res else {
+            lastConnectErr = -1
+            return -1
+        }
         defer { freeaddrinfo(res) }
+        if egressIf == 0 { egressIf = Socks5Router.findEgressInterface() }
         var p: UnsafeMutablePointer<addrinfo>? = first
         while let cur = p {
             let fd = socket(cur.pointee.ai_family, cur.pointee.ai_socktype, cur.pointee.ai_protocol)
             if fd >= 0 {
-                if connect(fd, cur.pointee.ai_addr, cur.pointee.ai_addrlen) == 0 { return fd }
+                // 关键：绑到物理出口网卡，否则这个 socket 会被系统再塞回本隧道形成死循环
+                if egressIf > 0 && cur.pointee.ai_family == AF_INET {
+                    var idx = egressIf
+                    _ = setsockopt(fd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &idx, socklen_t(MemoryLayout<Int32>.size))
+                }
+                let flags = fcntl(fd, F_GETFL, 0)
+                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+                let rc = connect(fd, cur.pointee.ai_addr, cur.pointee.ai_addrlen)
+                var ok = (rc == 0)
+                var lastErr: Int32 = rc == 0 ? 0 : errno
+                if !ok && lastErr == EINPROGRESS {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let pr = poll(&pfd, 1, 5000)
+                    if pr > 0 {
+                        var soErr: Int32 = 0
+                        var sl = socklen_t(MemoryLayout<Int32>.size)
+                        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &sl)
+                        if soErr == 0 { ok = true } else { lastErr = soErr }
+                    } else {
+                        lastErr = ETIMEDOUT
+                    }
+                }
+                if ok {
+                    _ = fcntl(fd, F_SETFL, flags)
+                    lastConnectErr = 0
+                    return fd
+                }
+                lastConnectErr = lastErr
                 close(fd)
             }
             p = cur.pointee.ai_next
@@ -287,7 +379,13 @@ final class Socks5Router {
                 break
             }
             if n == 0 { continue }
-            for i in 0..<2 where (fds[i].revents & Int16(POLLIN)) != 0 {
+            for i in 0..<2 where fds[i].revents != 0 {
+                let ev = fds[i].revents
+                if (ev & Int16(POLLIN)) == 0 {
+                    // 只有挂断/错误而没有数据可读：直接结束，避免 poll 空转
+                    if (ev & (Int16(POLLHUP) | Int16(POLLERR) | Int16(POLLNVAL))) != 0 { open = false; break }
+                    continue
+                }
                 let src = i == 0 ? a : b
                 let dst = i == 0 ? b : a
                 let r = buf.withUnsafeMutableBytes { p in
@@ -304,15 +402,25 @@ final class Socks5Router {
     // MARK: - UDP ASSOCIATE（直连中转）
 
     private func udpAssociate(_ client: Int32) {
+        if egressIf == 0 { egressIf = Socks5Router.findEgressInterface() }
+        // ufd：对公网发 UDP 的出口（绑物理网卡，否则会被系统塞回隧道形成回环）
         let ufd = socket(AF_INET, SOCK_DGRAM, 0)
-        if ufd < 0 {
+        // ufdLocal：回包给 hev（目标 127.0.0.1）用，不能绑物理网卡
+        let ufdLocal = socket(AF_INET, SOCK_DGRAM, 0)
+        if ufd < 0 || ufdLocal < 0 {
+            if ufd >= 0 { close(ufd) }
+            if ufdLocal >= 0 { close(ufdLocal) }
             _ = writeAll(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
+        }
+        if egressIf > 0 {
+            var idx = egressIf
+            _ = setsockopt(ufd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &idx, socklen_t(MemoryLayout<Int32>.size))
         }
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = 0
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_addr.s_addr = 0 // INADDR_ANY：既能收 hev 发到 127.0.0.1 的包，也能往公网发
         let ok = withUnsafePointer(to: &addr) { p in
             p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 bind(ufd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -320,6 +428,7 @@ final class Socks5Router {
         }
         if ok != 0 {
             close(ufd)
+            close(ufdLocal)
             _ = writeAll(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
         }
@@ -333,7 +442,7 @@ final class Socks5Router {
         let sport = UInt16(bigEndian: got.sin_port)
         let reply: [UInt8] = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1,
                               UInt8(sport >> 8), UInt8(sport & 0xff)]
-        if writeAll(client, reply) == false { close(ufd); return }
+        if writeAll(client, reply) == false { close(ufd); close(ufdLocal); return }
 
         var clientUDP: sockaddr_in? = nil
         var buf = [UInt8](repeating: 0, count: 65535)
@@ -344,6 +453,7 @@ final class Socks5Router {
             var one: UInt8 = 0
             _ = recv(client, &one, 1, 0)
             close(ufd)
+            close(ufdLocal)
         }
 
         while true {
@@ -425,12 +535,13 @@ final class Socks5Router {
             _ = withUnsafePointer(to: &cu2) { p in
                 p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                     out.withUnsafeBytes { raw in
-                        sendto(ufd, raw.baseAddress, out.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        sendto(ufdLocal, raw.baseAddress, out.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
                 }
             }
         }
         close(ufd)
+        close(ufdLocal)
     }
 
     // MARK: - 读写工具
