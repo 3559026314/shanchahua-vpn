@@ -202,9 +202,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let relayCount = relays.count
             relaysLock.unlock()
             let fdNow = HevTunnel.findFD()
-            runDirectProbe()
             let dbg = UserDefaults(suiteName: TunnelLog.suite)?.string(forKey: TunnelLog.key) ?? ""
-            let head = "探测: utunFd=\(fdNow) 本地端口=\(Socks5Router.shared.port) 路由线程=\(Socks5Router.shared.running) 引擎=\(hevExitInfo)\n\(Socks5Router.shared.egressInfo())\n\(probeInfo) · \(Socks5Router.shared.statLine())\n"
+            let head = "探测: utunFd=\(fdNow) 本地端口=\(Socks5Router.shared.port) 路由线程=\(Socks5Router.shared.running) 引擎=\(hevExitInfo)\n"
+                + "自检: \(Socks5Router.shared.selfTestLine)\n"
+                + "\(Socks5Router.shared.egressInfo())\n\(Socks5Router.shared.statLine())\n"
             let mid = dbg.isEmpty ? "共享日志: 空\n" : "日志:\n\(dbg)\n"
             let text = head + mid + "收进隧道的 IP \(count) 个 · 域名反查 \(hosts) 条 · 本次活动连接 \(relayCount) 路 · 丢弃 UDP \(udpDropped)\n最近被代理：" + (recent.isEmpty ? "暂无" : recent.joined(separator: " | "))
             completionHandler?(text.data(using: .utf8))
