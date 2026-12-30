@@ -130,6 +130,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if !list.isEmpty { domains = list }
             }
             if let b = cfg["blockv6"] as? String { blockV6 = (b != "0") }
+            // App 侧已经解析好的名单 IP 直接灌进来：「IP|域名,IP|域名」
+            // 扩展自己的 DNS 在隧道起来后有可能解析失败，那就是路由表空 → 规则域名全走直连。
+            if let spec = cfg["ips"] as? String, !spec.isEmpty { seedRoutes(from: spec) }
         }
 
         TunnelLog.clear()
@@ -298,6 +301,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return d
     }
 
+    /// 把 App 传来的「IP|域名」清单直接落成路由表（不依赖扩展自己解析 DNS）
+    private func seedRoutes(from spec: String) {
+        var seedMap: [String: String] = [:]
+        var seedIPs: [String] = []
+        for pair in spec.split(separator: ",") {
+            let parts = pair.split(separator: "|", maxSplits: 1)
+            let ip = parts[0].trimmingCharacters(in: .whitespaces)
+            guard !ip.isEmpty, ip.contains(".") else { continue }
+            let dom = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+            if !seedIPs.contains(ip) { seedIPs.append(ip) }
+            if !dom.isEmpty {
+                seedMap[ip] = dom
+                var arr = cache[dom] ?? []
+                if !arr.contains(ip) { arr.append(ip) }
+                cache[dom] = arr
+            }
+        }
+        guard !seedIPs.isEmpty else { return }
+        routeLock.lock()
+        for ip in seedIPs where !routed.contains(ip) { routed.append(ip) }
+        for (ip, d) in seedMap where ipDomains[ip] == nil { ipDomains[ip] = d }
+        let all = routed
+        routeLock.unlock()
+        Socks5Router.shared.proxyIPs = Set(all)
+        TunnelLog.add("配置文件带入名单 IP \(seedIPs.count) 条")
+    }
+
     static func resolveLocal(_ name: String) -> [String] {
         var hints = addrinfo()
         hints.ai_family = AF_INET
@@ -420,7 +450,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           task-stack-size: 24576
           tcp-buffer-size: 4096
           max-session-count: 768
-          connect-timeout: 5000
+          connect-timeout: 9000
           read-write-timeout: 60000
           log-file: \(hevLog)
           log-level: info
@@ -428,7 +458,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         """
 
         TunnelLog.add("hev 启动 配置下发 port=\(lp) log=\(hevLog)")
-        router.selfTest()
+        // 自检放到 6 秒后：它会真连多张网卡做探测，紧贴启动跑会占住 CPU 与锁，
+        // 把最先建立的几条连接拖过 hev 的超时。
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6) {
+            router.selfTest()
+        }
 
         hevExitInfo = "启动中…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
