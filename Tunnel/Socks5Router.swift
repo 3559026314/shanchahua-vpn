@@ -313,6 +313,79 @@ final class Socks5Router {
         return "出口 \(egressName)"
     }
 
+    /// 开机自检：把网卡、各网卡实测、直连实测、上游握手结果全部写进日志文件。
+    /// 用户连上以后不管有没有网，日志里都能看到到底卡在哪一步。
+    func selfTest() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let cands = Socks5Router.physicalCandidates()
+            TunnelLog.add("自检 物理网卡: " + (cands.isEmpty ? "一个都没有" :
+                cands.map { "\($0.1)#\($0.0)" }.joined(separator: ",")))
+
+            guard let ip = PacketTunnelProvider.resolveLocal("www.baidu.com").first else {
+                TunnelLog.add("自检 DNS: www.baidu.com 解析失败")
+                return
+            }
+            TunnelLog.add("自检 DNS: www.baidu.com -> \(ip)")
+
+            for (idx, name) in cands {
+                let ok = Socks5Router.tcpProbe(host: ip, port: 443, ifIndex: idx)
+                TunnelLog.add("自检 绑\(name)#\(idx) 连 \(ip):443 -> \(ok ? "通" : "断")")
+            }
+            let unbound = Socks5Router.tcpProbe(host: ip, port: 443, ifIndex: 0)
+            TunnelLog.add("自检 不绑网卡 连 \(ip):443 -> \(unbound ? "通" : "断")")
+
+            self.ensureEgress(force: true)
+            TunnelLog.add("自检 选定出口: \(self.egressInfo())")
+
+            // 上游服务器 TCP + SOCKS5 握手
+            let fd = self.connectAny(host: self.upstreamHost, port: self.upstreamPort, preferBound: false)
+            if fd < 0 {
+                TunnelLog.add("自检 上游 \(self.upstreamHost):\(self.upstreamPort) TCP 不通 err=\(self.lastConnectErr)")
+            } else {
+                let needAuth = !self.upstreamUser.isEmpty
+                var hello: [UInt8] = [0x05, needAuth ? 0x02 : 0x01]
+                hello.append(needAuth ? 0x02 : 0x00)
+                let wrote = self.writeAll(fd, hello)
+                var res = "写失败"
+                if wrote, let r = self.readExact(fd, 2) {
+                    res = "method=\(r[1])"
+                    if r[1] == 0x02 {
+                        var ab: [UInt8] = [0x01]
+                        let u = Array(self.upstreamUser.utf8), p = Array(self.upstreamPass.utf8)
+                        ab.append(UInt8(u.count)); ab.append(contentsOf: u)
+                        ab.append(UInt8(p.count)); ab.append(contentsOf: p)
+                        if self.writeAll(fd, ab), let ar = self.readExact(fd, 2) {
+                            res += " 认证=" + (ar[1] == 0x00 ? "成功" : "失败(\(ar[1]))")
+                            if ar[1] == 0 {
+                                var req: [UInt8] = [0x05, 0x01, 0x00, 0x03]
+                                let hb = Array("www.ifeng.com".utf8)
+                                req.append(UInt8(hb.count)); req.append(contentsOf: hb)
+                                req.append(0x00); req.append(0x50)
+                                if self.writeAll(fd, req), let h = self.readExact(fd, 4) {
+                                    res += " CONNECT=" + (h[1] == 0x00 ? "成功" : "拒绝(\(h[1]))")
+                                } else {
+                                    res += " CONNECT=无应答"
+                                }
+                            }
+                        } else {
+                            res += " 认证无应答"
+                        }
+                    }
+                }
+                close(fd)
+                TunnelLog.add("自检 上游 \(self.upstreamHost):\(self.upstreamPort) \(res)")
+            }
+
+            // 直连（走端口规则外的路径）
+            let t0 = Date()
+            let dfd = self.connectAny(host: ip, port: 443, preferBound: true)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            if dfd >= 0 { close(dfd) }
+            TunnelLog.add("自检 直连 \(ip):443 -> \(dfd >= 0 ? "通" : "不通 err=\(self.lastConnectErr)") \(ms)ms")
+        }
+    }
+
     /// 诊断自测：从扩展里直接连一个公网目标，返回 fd（<0 = 失败，错误码在 lastConnectErr）
     func probeDirect(host: String, port: UInt16) -> Int32 {
         let fd = connectDirect(host: host, port: port)
@@ -329,35 +402,41 @@ final class Socks5Router {
     }
 
     private func connectDirect(host: String, port: UInt16) -> Int32 {
+        connectAny(host: host, port: port, preferBound: true)
+    }
+
+    /// preferBound = true：直连目标优先绑物理网卡（绕开自己的隧道），失败再不绑重试。
+    /// preferBound = false：上游服务器地址本来就在路由排除列表里，先不绑更稳。
+    func connectAny(host: String, port: UInt16, preferBound: Bool) -> Int32 {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         var res: UnsafeMutablePointer<addrinfo>?
-        let ps = String(port)
-        guard getaddrinfo(host, ps, &hints, &res) == 0, let first = res else {
+        guard getaddrinfo(host, String(port), &hints, &res) == 0, let first = res else {
             lastConnectErr = -1
             return -1
         }
         defer { freeaddrinfo(res) }
         ensureEgress()
-        if egressIf <= 0 {
-            // 刚起来探测还没完成或上次没探到：立即补探一次
-            ensureEgress(force: true)
-        }
         let bound = egressIf
-        if bound <= 0 { lastConnectErr = EHOSTUNREACH; return -1 }
-        var p: UnsafeMutablePointer<addrinfo>? = first
-        while let cur = p {
-            if let fd = tryConnect(cur, boundIf: bound) { lastConnectErr = 0; return fd }
-            p = cur.pointee.ai_next
-        }
-        // 选中的网卡这次连不上（网络切换 / 选错）：重新实测挑一次再试
-        ensureEgress(force: true)
-        if egressIf != bound && egressIf > 0 {
-            p = first
+
+        let order: [Int32] = preferBound ? [bound, 0] : [0, bound]
+        for ifIdx in order {
+            var p: UnsafeMutablePointer<addrinfo>? = first
             while let cur = p {
-                if let fd = tryConnect(cur, boundIf: egressIf) { lastConnectErr = 0; return fd }
+                if let fd = tryConnect(cur, boundIf: ifIdx) { lastConnectErr = 0; return fd }
                 p = cur.pointee.ai_next
+            }
+            if ifIdx > 0 && ifIdx == bound {
+                // 绑网卡这条路不通：重新实测挑一次，换网卡再试
+                ensureEgress(force: true)
+                if egressIf > 0 && egressIf != bound {
+                    var q: UnsafeMutablePointer<addrinfo>? = first
+                    while let cur = q {
+                        if let fd = tryConnect(cur, boundIf: egressIf) { lastConnectErr = 0; return fd }
+                        q = cur.pointee.ai_next
+                    }
+                }
             }
         }
         return -1
@@ -398,8 +477,12 @@ final class Socks5Router {
     }
 
     private func connectUpstream(host: String, port: UInt16, isIPv4: Bool, ipv4: UInt32) -> Int32 {
-        let fd = connectDirect(host: upstreamHost, port: upstreamPort)
-        if fd < 0 { return -1 }
+        // 上游服务器地址已在清理后的路由排除表里，先不绑网卡（最稳），不通再绑
+        let fd = connectAny(host: upstreamHost, port: upstreamPort, preferBound: false)
+        if fd < 0 {
+            TunnelLog.add("上游连不上 \(upstreamHost):\(upstreamPort) err=\(lastConnectErr)")
+            return -1
+        }
         setTimeout(fd, 15)
 
         let needAuth = !upstreamUser.isEmpty
