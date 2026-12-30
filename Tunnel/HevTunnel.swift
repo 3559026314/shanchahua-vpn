@@ -44,6 +44,11 @@ enum HevTunnel {
         return nil
     }
 
+    /// 诊断用：直接探测当前能否找到 utun fd
+    static func findFD() -> Int32 {
+        return tunnelFileDescriptor() ?? -1
+    }
+
     /// 最近一次找到的 utun fd（-1 = 没找到），供诊断用
     static private(set) var lastFD: Int32 = -1
 
