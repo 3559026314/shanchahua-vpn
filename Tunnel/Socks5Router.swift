@@ -27,10 +27,14 @@ final class Socks5Router {
     private(set) var running = false
     private(set) var port: UInt16 = 0
 
-    /// 出口物理网卡 ifindex（en*=Wi‑Fi 优先，其次 pdp_ip*=蜂窝）。
+    /// 出口物理网卡 ifindex：不靠名字猜，逐个物理网卡真连一次公网 443 实测挑通的。
     /// 扩展进程自己建的 socket 默认会被系统再送回本隧道形成死循环，
-    /// 必须用 IP_BOUND_IF 绑到物理网卡，直连才能真正出网。
+    /// 必须用 IP_BOUND_IF 绑到真正能出网的物理网卡，直连才能通。
+    private let egressLock = NSLock()
     private var egressIf: Int32 = 0
+    private var egressName: String = "未探测"
+    private var egressPicked = false
+    private var lastEgressPick = Date(timeIntervalSince1970: 0)
     /// 直连诊断计数
     private(set) var directOK = 0
     private(set) var directFail = 0
@@ -45,7 +49,7 @@ final class Socks5Router {
         lock.lock()
         defer { lock.unlock() }
         if running { return port }
-        if egressIf == 0 { egressIf = Socks5Router.findEgressInterface() }
+        Thread.detachNewThread { [weak self] in self?.ensureEgress() }
 
         for candidate in [preferredPort, 0] {
             let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -225,13 +229,12 @@ final class Socks5Router {
 
     // MARK: - 出站
 
-    /// 找物理出口网卡：有 IPv4 的 en*（Wi‑Fi）优先，其次 pdp_ip*（蜂窝）
-    private static func findEgressInterface() -> Int32 {
+    /// 所有有 IPv4 的物理网卡（排除 lo0/utun/ipsec/awdl 等），en* 排前、pdp_ip* 其次
+    private static func physicalCandidates() -> [(Int32, String)] {
+        var out: [(Int32, String)] = []
         var addrs: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addrs) == 0, let base = addrs else { return 0 }
+        guard getifaddrs(&addrs) == 0, let base = addrs else { return out }
         defer { freeifaddrs(base) }
-        var wifi: Int32 = 0
-        var cell: Int32 = 0
         var cur: UnsafeMutablePointer<ifaddrs>? = base
         while let p = cur {
             cur = p.pointee.ifa_next
@@ -239,15 +242,75 @@ final class Socks5Router {
             guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
             guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
             let name = String(cString: p.pointee.ifa_name)
+            if name.hasPrefix("lo") || name.hasPrefix("utun") || name.hasPrefix("ipsec")
+                || name.hasPrefix("awdl") || name.hasPrefix("llw") || name.hasPrefix("anpi")
+                || name.hasPrefix("gif") || name.hasPrefix("stf") || name.hasPrefix("bridge")
+                || name.hasPrefix("ap") { continue }
             let idx = Int32(if_nametoindex(p.pointee.ifa_name))
-            if idx <= 0 { continue }
-            if name.hasPrefix("en") {
-                if wifi == 0 { wifi = idx }
-            } else if name.hasPrefix("pdp_ip") {
-                if cell == 0 { cell = idx }
-            }
+            if idx > 0 && !out.contains(where: { $0.0 == idx }) { out.append((idx, name)) }
         }
-        return wifi != 0 ? wifi : cell
+        func rank(_ n: String) -> Int { n.hasPrefix("en") ? 0 : (n.hasPrefix("pdp_ip") ? 1 : 2) }
+        return out.sorted { rank($0.1) < rank($1.1) }
+    }
+
+    /// 用指定网卡（0 = 不绑）对 host:port 做一次 TCP 连接实测，2.5 秒超时
+    private static func tcpProbe(host: String, port: UInt16, ifIndex: Int32) -> Bool {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, String(port), &hints, &res) == 0, let first = res else { return false }
+        defer { freeaddrinfo(res) }
+        let fd = socket(first.pointee.ai_family, first.pointee.ai_socktype, first.pointee.ai_protocol)
+        if fd < 0 { return false }
+        defer { close(fd) }
+        if ifIndex > 0 {
+            var idx = ifIndex
+            _ = setsockopt(fd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &idx, socklen_t(MemoryLayout<Int32>.size))
+        }
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        let rc = connect(fd, first.pointee.ai_addr, first.pointee.ai_addrlen)
+        if rc == 0 { return true }
+        if errno != EINPROGRESS { return false }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        if poll(&pfd, 1, 2500) <= 0 { return false }
+        var soErr: Int32 = 0
+        var sl = socklen_t(MemoryLayout<Int32>.size)
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &sl)
+        return soErr == 0
+    }
+
+    /// 挑出口网卡：逐个物理网卡实连 www.baidu.com:443，谁通选谁；都不通 egressIf = 0
+    private func ensureEgress(force: Bool = false) {
+        egressLock.lock()
+        defer { egressLock.unlock() }
+        if !force && egressPicked { return }
+        if force && egressPicked && Date().timeIntervalSince(lastEgressPick) < 3 { return }
+        var probeHost = "223.5.5.5"
+        if let ip = PacketTunnelProvider.resolveLocal("www.baidu.com").first { probeHost = ip }
+        var targets: [(String, UInt16)] = [(probeHost, 443), ("223.5.5.5", 443), ("114.114.114.114", 53)]
+        var chosen: Int32 = 0
+        var chosenName = "无"
+        var notes: [String] = []
+        for (idx, name) in Socks5Router.physicalCandidates() {
+            var ok = false
+            for (h, pt) in targets {
+                if Socks5Router.tcpProbe(host: h, port: pt, ifIndex: idx) { ok = true; break }
+            }
+            notes.append("\(name)#\(idx)=\(ok ? "通" : "断")")
+            if ok && chosen == 0 { chosen = idx; chosenName = name }
+        }
+        egressIf = chosen
+        egressName = "\(chosenName)#\(chosen) [" + (notes.isEmpty ? "无物理网卡" : notes.joined(separator: " ")) + "]"
+        egressPicked = true
+        lastEgressPick = Date()
+    }
+
+    func egressInfo() -> String {
+        egressLock.lock()
+        defer { egressLock.unlock() }
+        return "出口 \(egressName)"
     }
 
     /// 诊断自测：从扩展里直接连一个公网目标，返回 fd（<0 = 失败，错误码在 lastConnectErr）
@@ -276,44 +339,62 @@ final class Socks5Router {
             return -1
         }
         defer { freeaddrinfo(res) }
-        if egressIf == 0 { egressIf = Socks5Router.findEgressInterface() }
+        ensureEgress()
+        if egressIf <= 0 {
+            // 刚起来探测还没完成或上次没探到：立即补探一次
+            ensureEgress(force: true)
+        }
+        let bound = egressIf
+        if bound <= 0 { lastConnectErr = EHOSTUNREACH; return -1 }
         var p: UnsafeMutablePointer<addrinfo>? = first
         while let cur = p {
-            let fd = socket(cur.pointee.ai_family, cur.pointee.ai_socktype, cur.pointee.ai_protocol)
-            if fd >= 0 {
-                // 关键：绑到物理出口网卡，否则这个 socket 会被系统再塞回本隧道形成死循环
-                if egressIf > 0 && cur.pointee.ai_family == AF_INET {
-                    var idx = egressIf
-                    _ = setsockopt(fd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &idx, socklen_t(MemoryLayout<Int32>.size))
-                }
-                let flags = fcntl(fd, F_GETFL, 0)
-                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-                let rc = connect(fd, cur.pointee.ai_addr, cur.pointee.ai_addrlen)
-                var ok = (rc == 0)
-                var lastErr: Int32 = rc == 0 ? 0 : errno
-                if !ok && lastErr == EINPROGRESS {
-                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                    let pr = poll(&pfd, 1, 5000)
-                    if pr > 0 {
-                        var soErr: Int32 = 0
-                        var sl = socklen_t(MemoryLayout<Int32>.size)
-                        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &sl)
-                        if soErr == 0 { ok = true } else { lastErr = soErr }
-                    } else {
-                        lastErr = ETIMEDOUT
-                    }
-                }
-                if ok {
-                    _ = fcntl(fd, F_SETFL, flags)
-                    lastConnectErr = 0
-                    return fd
-                }
-                lastConnectErr = lastErr
-                close(fd)
-            }
+            if let fd = tryConnect(cur, boundIf: bound) { lastConnectErr = 0; return fd }
             p = cur.pointee.ai_next
         }
+        // 选中的网卡这次连不上（网络切换 / 选错）：重新实测挑一次再试
+        ensureEgress(force: true)
+        if egressIf != bound && egressIf > 0 {
+            p = first
+            while let cur = p {
+                if let fd = tryConnect(cur, boundIf: egressIf) { lastConnectErr = 0; return fd }
+                p = cur.pointee.ai_next
+            }
+        }
         return -1
+    }
+
+    private func tryConnect(_ cur: UnsafeMutablePointer<addrinfo>, boundIf: Int32) -> Int32? {
+        let fd = socket(cur.pointee.ai_family, cur.pointee.ai_socktype, cur.pointee.ai_protocol)
+        if fd < 0 { return nil }
+        // 关键：绑到实测能通的物理网卡，否则 socket 会被系统再塞回本隧道形成死循环
+        if boundIf > 0 && cur.pointee.ai_family == AF_INET {
+            var idx = boundIf
+            _ = setsockopt(fd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &idx, socklen_t(MemoryLayout<Int32>.size))
+        }
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        let rc = connect(fd, cur.pointee.ai_addr, cur.pointee.ai_addrlen)
+        var ok = (rc == 0)
+        var lastErr: Int32 = rc == 0 ? 0 : errno
+        if !ok && lastErr == EINPROGRESS {
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let pr = poll(&pfd, 1, 5000)
+            if pr > 0 {
+                var soErr: Int32 = 0
+                var sl = socklen_t(MemoryLayout<Int32>.size)
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &sl)
+                if soErr == 0 { ok = true } else { lastErr = soErr }
+            } else {
+                lastErr = ETIMEDOUT
+            }
+        }
+        if ok {
+            _ = fcntl(fd, F_SETFL, flags)
+            return fd
+        }
+        lastConnectErr = lastErr
+        close(fd)
+        return nil
     }
 
     private func connectUpstream(host: String, port: UInt16, isIPv4: Bool, ipv4: UInt32) -> Int32 {
@@ -402,7 +483,8 @@ final class Socks5Router {
     // MARK: - UDP ASSOCIATE（直连中转）
 
     private func udpAssociate(_ client: Int32) {
-        if egressIf == 0 { egressIf = Socks5Router.findEgressInterface() }
+        ensureEgress()
+        let egressIf = self.egressIf
         // ufd：对公网发 UDP 的出口（绑物理网卡，否则会被系统塞回隧道形成回环）
         let ufd = socket(AF_INET, SOCK_DGRAM, 0)
         // ufdLocal：回包给 hev（目标 127.0.0.1）用，不能绑物理网卡
