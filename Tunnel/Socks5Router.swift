@@ -594,30 +594,28 @@ final class Socks5Router {
     // MARK: - UDP ASSOCIATE（直连中转）
 
     private func udpAssociate(_ client: Int32) {
-        // ufd：直连出口；ufdLocal：回包给 hev；ufdProxy：走服务器时的 UDP 出口
+        // ufd：对公网发 UDP 的出口，裸 socket（NECP 保证不回环）
         let ufd = socket(AF_INET, SOCK_DGRAM, 0)
+        // ufdLocal：回包给 hev（目标 127.0.0.1）用
         let ufdLocal = socket(AF_INET, SOCK_DGRAM, 0)
-        let ufdProxy = socket(AF_INET, SOCK_DGRAM, 0)
-        if ufd < 0 || ufdLocal < 0 || ufdProxy < 0 {
-            for f in [ufd, ufdLocal, ufdProxy] where f >= 0 { close(f) }
+        if ufd < 0 || ufdLocal < 0 {
+            if ufd >= 0 { close(ufd) }
+            if ufdLocal >= 0 { close(ufdLocal) }
             _ = writeAll(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
         }
-        var anyAddr = sockaddr_in()
-        anyAddr.sin_family = sa_family_t(AF_INET)
-        anyAddr.sin_port = 0
-        anyAddr.sin_addr.s_addr = 0
-        var bindFailed = false
-        for f in [ufd, ufdLocal, ufdProxy] {
-            let ok = withUnsafePointer(to: &anyAddr) { p in
-                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    bind(f, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = 0 // INADDR_ANY：既能收 hev 发到 127.0.0.1 的包，也能往公网发
+        let ok = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(ufd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
-            if ok != 0 { bindFailed = true }
         }
-        if bindFailed {
-            for f in [ufd, ufdLocal, ufdProxy] { close(f) }
+        if ok != 0 {
+            close(ufd)
+            close(ufdLocal)
             _ = writeAll(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
         }
@@ -631,236 +629,106 @@ final class Socks5Router {
         let sport = UInt16(bigEndian: got.sin_port)
         let reply: [UInt8] = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1,
                               UInt8(sport >> 8), UInt8(sport & 0xff)]
-        if writeAll(client, reply) == false {
-            for f in [ufd, ufdLocal, ufdProxy] { close(f) }
-            return
-        }
+        if writeAll(client, reply) == false { close(ufd); close(ufdLocal); return }
 
-        // 端口规则：命中 proxyPorts 的 UDP 也要走服务器（和 TCP 一样），
-        // 否则游戏 17500 的 UDP 是手机直连出去的，等于没加速。
-        var proxyReady = false
-        var proxyFD: Int32 = -1
-        var proxySrv = sockaddr_in()
         var clientUDP: sockaddr_in? = nil
+        var buf = [UInt8](repeating: 0, count: 65535)
 
-        func openProxy() -> Bool {
-            let tfd = connectAny(host: upstreamHost, port: upstreamPort, preferBound: false)
-            if tfd < 0 {
-                TunnelLog.add("UDP 控制连接失败 err=\(lastConnectErr)")
-                return false
-            }
-            setTimeout(tfd, 10)
-            let needAuth = !upstreamUser.isEmpty
-            var hello: [UInt8] = [0x05, needAuth ? 0x02 : 0x01]
-            hello.append(needAuth ? 0x02 : 0x00)
-            if writeAll(tfd, hello) == false { close(tfd); return false }
-            guard let r = readExact(tfd, 2), r[0] == 0x05 else { close(tfd); return false }
-            if r[1] == 0x02 {
-                var ab: [UInt8] = [0x01]
-                let u = Array(upstreamUser.utf8), p = Array(upstreamPass.utf8)
-                ab.append(UInt8(u.count)); ab.append(contentsOf: u)
-                ab.append(UInt8(p.count)); ab.append(contentsOf: p)
-                if writeAll(tfd, ab) == false { close(tfd); return false }
-                guard let ar = readExact(tfd, 2), ar[1] == 0x00 else { close(tfd); return false }
-            } else if r[1] != 0x00 {
-                close(tfd); return false
-            }
-            // CMD 0x03 UDP ASSOCIATE，DST 0.0.0.0:0
-            let req: [UInt8] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
-            if writeAll(tfd, req) == false { close(tfd); return false }
-            guard let h = readExact(tfd, 4) else { close(tfd); return false }
-            if h[0] != 0x05 || h[1] != 0x00 {
-                TunnelLog.add("UDP ASSOCIATE 被拒 code=\(h[1])")
-                close(tfd)
-                return false
-            }
-            var bnd = sockaddr_in()
-            bnd.sin_family = sa_family_t(AF_INET)
-            switch h[3] {
-            case 0x01:
-                guard let b = readExact(tfd, 6) else { close(tfd); return false }
-                bnd.sin_addr.s_addr = UInt32(b[0]) | (UInt32(b[1]) << 8)
-                    | (UInt32(b[2]) << 16) | (UInt32(b[3]) << 24)
-                bnd.sin_port = (UInt16(b[4]) << 8 | UInt16(b[5])).bigEndian
-            case 0x03:
-                guard let l = readExact(tfd, 1), let d = readExact(tfd, Int(l[0])),
-                      let pb = readExact(tfd, 2) else { close(tfd); return false }
-                let name = String(decoding: d, as: UTF8.self)
-                var resolved = in_addr()
-                if inet_pton(AF_INET, name, &resolved) == 1 { bnd.sin_addr = resolved }
-                bnd.sin_port = (UInt16(pb[0]) << 8 | UInt16(pb[1])).bigEndian
-            default:
-                close(tfd)
-                return false
-            }
-            // 有的服务器回 0.0.0.0:0，表示"发到我这个 socks 端口就行"
-            if bnd.sin_addr.s_addr == 0 { _ = inet_pton(AF_INET, upstreamHost, &bnd.sin_addr) }
-            if bnd.sin_port == 0 { bnd.sin_port = upstreamPort.bigEndian }
-            proxyFD = tfd
-            proxySrv = bnd
-            proxyReady = true
-            TunnelLog.add("UDP 中继就绪 \(upstreamHost):\(upstreamPort)")
-            return true
+        // client 关闭 → 退出
+        Thread.detachNewThread { [weak self] in
+            _ = self
+            var one: UInt8 = 0
+            _ = recv(client, &one, 1, 0)
+            close(ufd)
+            close(ufdLocal)
         }
 
-        var buf = [UInt8](repeating: 0, count: 65535)
         while true {
-            var pfds = [pollfd(fd: client, events: Int16(POLLIN), revents: 0),
-                        pollfd(fd: ufd, events: Int16(POLLIN), revents: 0),
-                        pollfd(fd: ufdProxy, events: Int16(POLLIN), revents: 0)]
-            let pr = pfds.withUnsafeMutableBufferPointer { bp -> Int32 in
-                poll(bp.baseAddress, 3, 2000)
+            var src = sockaddr_in()
+            var slen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = buf.withUnsafeMutableBytes { p -> Int in
+                withUnsafeMutablePointer(to: &src) { sp in
+                    sp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(ufd, p.baseAddress, p.count, 0, sa, &slen)
+                    }
+                }
             }
-            if pr < 0 {
+            if n <= 0 {
+                if errno == EBADF { break }
                 if errno == EINTR { continue }
                 break
             }
-            if pr == 0 { continue }
+            let data = Array(buf[0..<n])
 
-            // 客户端那边断了就收摊
-            if (pfds[0].revents & (Int16(POLLIN) | Int16(POLLHUP) | Int16(POLLERR))) != 0 {
-                var one: UInt8 = 0
-                let r = recv(client, &one, 1, 0)
-                if r <= 0 { break }
-            }
-
-            // 服务器回的 UDP（带 socks5 UDP 头）
-            if (pfds[2].revents & Int16(POLLIN)) != 0 {
-                var src = sockaddr_in()
-                var slen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let n = buf.withUnsafeMutableBytes { p -> Int in
-                    withUnsafeMutablePointer(to: &src) { sp in
-                        sp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                            recvfrom(ufdProxy, p.baseAddress, p.count, 0, sa, &slen)
-                        }
-                    }
-                }
-                if n > 10 {
-                    let data = Array(buf[0..<n])
-                    if data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x00 {
-                        var payload: [UInt8]? = nil
-                        var sip: [UInt8] = [0, 0, 0, 0]
-                        var sp: UInt16 = 0
-                        if data[3] == 0x01, data.count > 10 {
-                            sip = [data[4], data[5], data[6], data[7]]
-                            sp = UInt16(data[8]) << 8 | UInt16(data[9])
-                            payload = Array(data[10...])
-                        } else if data[3] == 0x03, data.count > 5 {
-                            let l = Int(data[4])
-                            if data.count > 5 + l + 2 {
-                                var resolved = in_addr()
-                                let name = String(decoding: data[5..<(5 + l)], as: UTF8.self)
-                                if inet_pton(AF_INET, name, &resolved) == 1 {
-                                    sip = [UInt8(resolved.s_addr & 0xff), UInt8((resolved.s_addr >> 8) & 0xff),
-                                           UInt8((resolved.s_addr >> 16) & 0xff), UInt8((resolved.s_addr >> 24) & 0xff)]
-                                }
-                                sp = UInt16(data[5 + l]) << 8 | UInt16(data[6 + l])
-                                payload = Array(data[(7 + l)...])
-                            }
-                        }
-                        if let body = payload, let cu = clientUDP {
-                            var out: [UInt8] = [0x00, 0x00, 0x00, 0x01]
-                            out.append(contentsOf: sip)
-                            out.append(UInt8(sp >> 8)); out.append(UInt8(sp & 0xff))
-                            out.append(contentsOf: body)
-                            var cu2 = cu
-                            _ = withUnsafePointer(to: &cu2) { p in
-                                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                                    out.withUnsafeBytes { raw in
-                                        sendto(ufd, raw.baseAddress, out.count, 0, sa,
-                                               socklen_t(MemoryLayout<sockaddr_in>.size))
+            // 从本地客户端来的：带 socks5 UDP 头（00 00 00 ATYP ...）
+            if data.count > 8 && data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x00 {
+                    clientUDP = src
+                    var off = 4
+                    var dst = sockaddr_in()
+                    dst.sin_family = sa_family_t(AF_INET)
+                    if data[3] == 0x01, data.count >= 10 {
+                        dst.sin_addr.s_addr = UInt32(data[4]) | (UInt32(data[5]) << 8) | (UInt32(data[6]) << 16) | (UInt32(data[7]) << 24)
+                        off = 8
+                    } else if data[3] == 0x03, data.count > 5 {
+                        let l = Int(data[4])
+                        let name = String(decoding: data[5..<(5 + l)], as: UTF8.self)
+                        var resolved = in_addr()
+                        if inet_pton(AF_INET, name, &resolved) != 1 {
+                            var hints = addrinfo()
+                            hints.ai_family = AF_INET
+                            hints.ai_socktype = SOCK_DGRAM
+                            var res: UnsafeMutablePointer<addrinfo>?
+                            if getaddrinfo(name, nil, &hints, &res) == 0, let f = res {
+                                if let sa = f.pointee.ai_addr {
+                                    sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                                        dst.sin_addr = $0.pointee.sin_addr
                                     }
                                 }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // hev 发来的（或直连目标回来的）
-            if (pfds[1].revents & Int16(POLLIN)) != 0 {
-                var src = sockaddr_in()
-                var slen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let n = buf.withUnsafeMutableBytes { p -> Int in
-                    withUnsafeMutablePointer(to: &src) { sp in
-                        sp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                            recvfrom(ufd, p.baseAddress, p.count, 0, sa, &slen)
-                        }
-                    }
-                }
-                if n > 0 {
-                    let data = Array(buf[0..<n])
-                    if data.count > 8 && data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x00 {
-                        // 本地客户端来的：带 socks5 UDP 头（00 00 00 ATYP ...）
-                        clientUDP = src
-                        if data[3] == 0x01, data.count >= 10 {
-                            let ipBytes = [data[4], data[5], data[6], data[7]]
-                            let port = UInt16(data[8]) << 8 | UInt16(data[9])
-                            let payload = Array(data[10...])
-                            var dst = sockaddr_in()
-                            dst.sin_family = sa_family_t(AF_INET)
-                            dst.sin_addr.s_addr = UInt32(ipBytes[0]) | (UInt32(ipBytes[1]) << 8)
-                                | (UInt32(ipBytes[2]) << 16) | (UInt32(ipBytes[3]) << 24)
-                            dst.sin_port = port.bigEndian
-
-                            let needProxy = proxyPorts.contains(port)
-                            if needProxy && proxyReady {
-                                // 裹上 socks5 UDP 头发给服务器
-                                var pkt: [UInt8] = [0x00, 0x00, 0x00, 0x01]
-                                pkt.append(contentsOf: ipBytes)
-                                pkt.append(UInt8(port >> 8)); pkt.append(UInt8(port & 0xff))
-                                pkt.append(contentsOf: payload)
-                                var srv = proxySrv
-                                _ = withUnsafePointer(to: &srv) { p in
-                                    p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                                        pkt.withUnsafeBytes { raw in
-                                            sendto(ufdProxy, raw.baseAddress, pkt.count, 0, sa,
-                                                   socklen_t(MemoryLayout<sockaddr_in>.size))
-                                        }
-                                    }
-                                }
-                            } else if needProxy && !proxyReady && openProxy() {
-                                // 刚建好中继，这包先丢，下一包就走服务器
+                                freeaddrinfo(res)
                             } else {
-                                // 规则外，或者服务器不支持 UDP：按直连发
-                                _ = withUnsafePointer(to: &dst) { p in
-                                    p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                                        payload.withUnsafeBytes { raw in
-                                            sendto(ufd, raw.baseAddress, payload.count, 0, sa,
-                                                   socklen_t(MemoryLayout<sockaddr_in>.size))
-                                        }
-                                    }
-                                }
+                                continue
                             }
+                        } else {
+                            dst.sin_addr = resolved
                         }
+                        off = 5 + l
+                    } else {
                         continue
                     }
-
-                    // 直连目标回来的：包一层 socks5 UDP 头回给客户端
-                    guard let cu = clientUDP else { continue }
-                    var out: [UInt8] = [0x00, 0x00, 0x00, 0x01]
-                    let ip = src.sin_addr.s_addr
-                    out.append(UInt8(ip & 0xff)); out.append(UInt8((ip >> 8) & 0xff))
-                    out.append(UInt8((ip >> 16) & 0xff)); out.append(UInt8((ip >> 24) & 0xff))
-                    let sp = UInt16(bigEndian: src.sin_port)
-                    out.append(UInt8(sp >> 8)); out.append(UInt8(sp & 0xff))
-                    out.append(contentsOf: data)
-                    var cu2 = cu
-                    _ = withUnsafePointer(to: &cu2) { p in
+                    guard data.count >= off + 2 else { continue }
+                    let port = UInt16(data[off]) << 8 | UInt16(data[off + 1])
+                    dst.sin_port = port.bigEndian
+                    let payload = Array(data[(off + 2)...])
+                    _ = withUnsafePointer(to: &dst) { p in
                         p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                            out.withUnsafeBytes { raw in
-                                sendto(ufd, raw.baseAddress, out.count, 0, sa,
-                                       socklen_t(MemoryLayout<sockaddr_in>.size))
+                            payload.withUnsafeBytes { raw in
+                                sendto(ufd, raw.baseAddress, payload.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
                             }
                         }
+                    }
+                    continue
+            }
+
+            // 从目标回来的：包一层 socks5 UDP 头回给客户端
+            guard let cu = clientUDP else { continue }
+            var out = [UInt8]([0x00, 0x00, 0x00, 0x01])
+            let ip = src.sin_addr.s_addr
+            out.append(UInt8(ip & 0xff)); out.append(UInt8((ip >> 8) & 0xff))
+            out.append(UInt8((ip >> 16) & 0xff)); out.append(UInt8((ip >> 24) & 0xff))
+            let sp = UInt16(bigEndian: src.sin_port)
+            out.append(UInt8(sp >> 8)); out.append(UInt8(sp & 0xff))
+            out.append(contentsOf: data)
+            var cu2 = cu
+            _ = withUnsafePointer(to: &cu2) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    out.withUnsafeBytes { raw in
+                        sendto(ufdLocal, raw.baseAddress, out.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
                 }
             }
         }
-        if proxyFD >= 0 { close(proxyFD) }
         close(ufd)
         close(ufdLocal)
-        close(ufdProxy)
     }
     // MARK: - 读写工具
 
