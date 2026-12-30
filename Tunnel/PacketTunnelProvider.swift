@@ -94,6 +94,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var recentHits: [String] = []
     /// 是否把 IPv6 关进隧道（流量下防 IPv6 绕过）；纯 IPv6 网络要关掉
     private var blockV6 = true
+    /// 引擎运行结果摘要（诊断用）
+    private var hevExitInfo = "未启动"
 
     // MARK: - 生命周期
 
@@ -170,7 +172,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             relaysLock.lock()
             let relayCount = relays.count
             relaysLock.unlock()
-            let text = "收进隧道的 IP \(count) 个 · 域名反查 \(hosts) 条 · 本次解析成功 \(lastResolvedHosts) 条 · 活动连接 \(relayCount) 路 · 丢弃 UDP \(udpDropped)\n最近被代理：" + (recent.isEmpty ? "暂无" : recent.joined(separator: " | "))
+            let fdNow = HevTunnel.findFD()
+            let dbg = UserDefaults(suiteName: TunnelLog.suite)?.string(forKey: TunnelLog.key) ?? ""
+            let head = "探测: utunFd=\(fdNow) 本地端口=\(Socks5Router.shared.port) 路由线程=\(Socks5Router.shared.running) 引擎=\(hevExitInfo)\n"
+            let mid = dbg.isEmpty ? "共享日志: 空\n" : "日志:\n\(dbg)\n"
+            let text = head + mid + "收进隧道的 IP \(count) 个 · 域名反查 \(hosts) 条 · 本次活动连接 \(relayCount) 路 · 丢弃 UDP \(udpDropped)\n最近被代理：" + (recent.isEmpty ? "暂无" : recent.joined(separator: " | "))
             completionHandler?(text.data(using: .utf8))
             return
         }
@@ -374,8 +380,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let lp = router.start()
         TunnelLog.add("router start port=\(lp)")
         if lp == 0 {
-            NSLog("Socks5Router 起不来，断开 VPN")
-            cancelTunnelWithError(nil)
+            hevExitInfo = "router 起不来(port=0)"
             return
         }
         NSLog("Socks5Router 监听 127.0.0.1:\(lp)")
@@ -399,15 +404,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           limit-nofile: 65535
         """
 
+        hevExitInfo = "启动中…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let t0 = Date()
             let code = HevTunnel.run(config: cfg)
             let dt = Date().timeIntervalSince(t0)
-            TunnelLog.add("hev exit code=\(code) dt=\(String(format: "%.2f", dt))s fd=\(HevTunnel.lastFD)")
+            let info = "退出 code=\(code) 跑了\(String(format: "%.2f", dt))s fd=\(HevTunnel.lastFD)"
+            TunnelLog.add("hev " + info)
             NSLog("hev 退出 code=\(code) 运行 \(Int(dt))s")
-            // 引擎没起来（拿不到 utun fd / 配置被拒）就立刻断掉 VPN，
-            // 否则全量接管会变成“连着但没有网”，用户连网页都打不开。
-            if code != 0 && dt < 10 { self?.cancelTunnelWithError(nil) }
+            // 诊断版：不再自动断开，保持连接好让 App 能通过 sendProviderMessage 读到状态
+            DispatchQueue.main.async { self?.hevExitInfo = info }
         }
     }
 
