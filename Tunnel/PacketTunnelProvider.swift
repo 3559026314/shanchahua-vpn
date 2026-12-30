@@ -294,6 +294,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         // 名单域名的解析结果同步给路由器：这些 IP 照旧走服务器（域名在这层已经变成 IP）
         Socks5Router.shared.proxyIPs = Set(merged)
+        // IP → 域名反查也同步过去：发 CONNECT 时用域名（和 App 侧验证同一发法）
+        Socks5Router.shared.domainMap = mergedMap
 
         guard force || changed else { return }
         // 路由表只在 startTunnel 里下发一次：中途重新 setTunnelNetworkSettings 会把 utun 换掉，
@@ -331,8 +333,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         for ip in seedIPs where !routed.contains(ip) { routed.append(ip) }
         for (ip, d) in seedMap where ipDomains[ip] == nil { ipDomains[ip] = d }
         let all = routed
+        let allMap = ipDomains
         routeLock.unlock()
         Socks5Router.shared.proxyIPs = Set(all)
+        Socks5Router.shared.domainMap = allMap
         TunnelLog.add("配置文件带入名单 IP \(seedIPs.count) 条")
     }
 
@@ -424,6 +428,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if !d.isEmpty && !doms.contains(d) { doms.append(d) }
         }
         router.proxyDomains = doms
+        routeLock.lock()
+        let dmap = ipDomains
+        routeLock.unlock()
+        router.domainMap = dmap
 
         let lp = router.start()
         TunnelLog.add("router start port=\(lp)")
@@ -441,7 +449,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         socks5:
           port: \(lp)
           address: 127.0.0.1
-          udp: 'udp'
+          udp: 'off'
         misc:
           task-stack-size: 24576
           tcp-buffer-size: 4096
@@ -462,14 +470,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         hevExitInfo = "启动中…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let t0 = Date()
-            let code = HevTunnel.run(config: cfg)
-            let dt = Date().timeIntervalSince(t0)
-            let info = "退出 code=\(code) 跑了\(String(format: "%.2f", dt))s fd=\(HevTunnel.lastFD)"
-            TunnelLog.add("hev " + info)
-            NSLog("hev 退出 code=\(code) 运行 \(Int(dt))s")
-            // 诊断版：不再自动断开，保持连接好让 App 能通过 sendProviderMessage 读到状态
-            DispatchQueue.main.async { self?.hevExitInfo = info }
+            var attempt = 0
+            while true {
+                attempt += 1
+                let t0 = Date()
+                let code = HevTunnel.run(config: cfg)
+                let dt = Date().timeIntervalSince(t0)
+                let info = "退出 code=\(code) 跑了\(String(format: "%.2f", dt))s fd=\(HevTunnel.lastFD) 第\(attempt)次"
+                TunnelLog.add("hev " + info)
+                NSLog("hev 退出 code=\(code) 运行 \(Int(dt))s")
+                let bad = (code != 0) || (HevTunnel.lastFD < 0)
+                // 引擎异常退出会让「只有名单 IP 黑洞」：其它流量不受影响，所以必须自动拉起来
+                guard let self = self, self.running, bad, attempt < 3 else {
+                    DispatchQueue.main.async { self?.hevExitInfo = info }
+                    return
+                }
+                TunnelLog.add("hev 异常，1.5 秒后重启（第\(attempt + 1)次）")
+                Thread.sleep(forTimeInterval: 1.5)
+            }
         }
     }
 
