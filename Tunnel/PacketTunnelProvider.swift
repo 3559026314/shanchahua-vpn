@@ -295,7 +295,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         Socks5Router.shared.proxyIPs = Set(merged)
 
         guard force || changed else { return }
-        // 全量接管后路由不再需要变化，避免重复 setTunnelNetworkSettings 打扰 hev 的 fd
+        // 路由表只在 startTunnel 里下发一次：中途重新 setTunnelNetworkSettings 会把 utun 换掉，
+        // hev 抓着的 fd 就废了（整机断网）。所以启动后再解析出的新 IP 只用于域名映射，
+        // 不进系统路由 —— 宁可少代理几条，也不碰已连上的链路。
     }
 
     /// 这个目标 IP 属于名单里的哪个域名（发给服务器用域名，服务器自己解析）
@@ -366,43 +368,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         routeLock.lock()
         let ips = routed
         routeLock.unlock()
-        _ = ips
-
-        // 全量接管 IPv4：所有连接都进 lwIP，由端口规则决定走服务器还是直连。
-        // 端口判断在 Socks5Router 里做，系统路由这一层不需要（也没法）写端口。
-        v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "0.0.0.0")]
-        var excluded = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
-        // DNS 服务器直连，解析不经过隧道（多备几个，海外网络下阿里/DNSPod 经常慢或不通）
-        let dnsServers = PacketTunnelProvider.dnsServers
-        for dns in dnsServers {
-            excluded.append(NEIPv4Route(destinationAddress: dns, subnetMask: "255.255.255.255"))
-        }
-        // tun-excluded-routes（照小火箭配置）：局域网与保留段不进隧道
-        for cidr in ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-                     "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
-                     "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
-                     "224.0.0.0/4", "255.255.255.255/32"] {
-            let seg = cidr.split(separator: "/")
-            if seg.count == 2, let prefix = Int(seg[1]) {
-                excluded.append(NEIPv4Route(destinationAddress: String(seg[0]),
-                                            subnetMask: PacketTunnelProvider.mask(for: prefix)))
+        // 只接管名单域名解析出来的那几个 IP（每条 /32）：
+        // 游戏、网页、其它 App 的流量一律不碰，原路走系统自己的路由，和没开 VPN 完全一样。
+        // 这就是小火箭那种「只代理名单流量」的路由形态，不再 0.0.0.0/0 全量接管。
+        var includes: [NEIPv4Route] = []
+        for ip in ips where ip.contains(".") && ip != socksHost {
+            if !includes.contains(where: { $0.destinationAddress == ip }) {
+                includes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
             }
         }
-        v4.excludedRoutes = excluded
+        v4.includedRoutes = includes
+        v4.excludedRoutes = []      // 没收的 IP 本来就不进隧道，不用再排除
         settings.ipv4Settings = v4
 
-        // 把 IPv6 关进隧道并丢弃：手机一旦有 IPv6 就会优先走 IPv6（百度有 AAAA），
-        // 那样流量完全绕过本隧道，表现就是“有的手机 Charles 没数据”。
-        // 丢弃后 Happy Eyeballs 会立刻改走 IPv4，正好落进上面的路由。
-        // v6 一律不接管：以前接管后只能丢包，Wi-Fi 有 v6 的游戏会被直接掐死。
-        // 不接管时 v6 走系统原生直连，可用性优先。
+        // IPv6 一律不接管：v6 走系统原生直连。
+        // 17500 那一路是 IPv4（抓包里全是 v4 字面量，101.91/117.185/101.226 等），
+        // 不接管 v6 对游戏没有影响，也不会把有 v6 的网络掐死。
         settings.ipv6Settings = nil
         _ = blockV6
 
-        // DNS 固定成公共 IPv4 服务器，并已从隧道排除：
-        // 解析完全走系统原生，杜绝「接管后 DNS 转发出错导致整机断网」
-        settings.dnsSettings = NEDNSSettings(servers: dnsServers)
+        // DNS 也不动：不下发 dnsSettings，解析继续用 Wi-Fi 自己的 DNS，
+        // 避免「接管 DNS 之后整机解析出错」。
+        settings.dnsSettings = nil
         settings.mtu = 1400
+        TunnelLog.add("下发路由 \(includes.count) 条（只接管名单 IP，其余一律直连）")
         return settings
     }
 
