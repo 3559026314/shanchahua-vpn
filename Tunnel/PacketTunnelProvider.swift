@@ -461,12 +461,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         socks5:
           port: \(lp)
           address: 127.0.0.1
-          udp: 'udp'
+          udp: 'off'
         misc:
           task-stack-size: 24576
           tcp-buffer-size: 4096
           max-session-count: 768
-          connect-timeout: 5000
+          connect-timeout: 9000
           read-write-timeout: 60000
           log-file: stderr
           log-level: error
