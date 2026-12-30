@@ -320,6 +320,9 @@ final class VPNManager: ObservableObject {
                         let merged = (fileLog.isEmpty ? "" : fileLog + "\n") + s
                         self.diagText = merged
                         UIPasteboard.general.string = merged
+                    } else if fileLog.isEmpty {
+                        self.diagText = "扩展没回数据（扩展可能已经退出，或系统没把消息送进去）"
+                        UIPasteboard.general.string = self.diagText
                     }
                 }
             }
