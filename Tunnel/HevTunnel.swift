@@ -28,7 +28,7 @@ enum HevTunnel {
                     ret = getpeername(fd, $0, &len)
                 }
             }
-            if ret != 0 || addr.sc_family != AF_SYSTEM {
+            if ret != 0 || addr.sc_family != 32 {
                 continue
             }
             if ctlInfo.ctl_id == 0 {
