@@ -41,12 +41,20 @@ workflows:
 
       - name: Build unsigned
         script: |
-          set -e
+          set +e
           xcodebuild -project ShanChaHua.xcodeproj -scheme ShanChaHua \
             -configuration Release -sdk iphoneos -destination "generic/platform=iOS" \
             -derivedDataPath build/dd \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build
+            build > /tmp/build.log 2>&1
+          CODE=$?
+          echo "=== compile errors ==="
+          grep -n "error:" /tmp/build.log | head -40
+          echo "=== context ==="
+          grep -n -A3 -B3 "error:" /tmp/build.log | head -80
+          echo "=== tail ==="
+          tail -20 /tmp/build.log
+          exit $CODE
 
       - name: ldid sign and package
         script: |
