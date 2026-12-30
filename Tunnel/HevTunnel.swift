@@ -44,9 +44,16 @@ enum HevTunnel {
         return nil
     }
 
+    /// 最近一次找到的 utun fd（-1 = 没找到），供诊断用
+    static private(set) var lastFD: Int32 = -1
+
     /// 阻塞运行，直到 quit() 或出错。返回 0 表示正常跑完。
     static func run(config: String) -> Int32 {
-        guard let fd = tunnelFileDescriptor() else { return -1 }
+        guard let fd = tunnelFileDescriptor() else {
+            lastFD = -1
+            return -1
+        }
+        lastFD = fd
         var bytes = Array(config.utf8)
         bytes.append(0)
         let code = bytes.withUnsafeBufferPointer { (buf: UnsafeBufferPointer<UInt8>) -> Int32 in
