@@ -25,16 +25,19 @@ workflows:
           ldid -h 2>&1 | head -2 || echo "ldid missing"
           xcodebuild -version
 
+      - name: Fetch hev framework
+        script: |
+          set -e
+          mkdir -p Vendor
+          curl -fL -o /tmp/hev.zip "https://github.com/EbrahimTahernejad/Tun2SocksKit/releases/download/5.20.0/HevSocks5Tunnel.xcframework.zip"
+          unzip -q -o /tmp/hev.zip -d Vendor
+          ls -R Vendor | head -20
+
       - name: Generate Xcode project
         script: |
           set -e
           xcodegen generate
           ls -1
-
-      - name: Resolve packages
-        script: |
-          set -e
-          xcodebuild -resolvePackageDependencies -project ShanChaHua.xcodeproj -scheme ShanChaHua || true
 
       - name: Build unsigned
         script: |
