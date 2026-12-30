@@ -39,6 +39,7 @@ final class Socks5Router {
     private(set) var directOK = 0
     private(set) var directFail = 0
     private(set) var lastConnectErr: Int32 = 0
+    private var inflightDirect = 0
     private var failLog: [String] = []
     private let statLock = NSLock()
 
@@ -357,14 +358,8 @@ final class Socks5Router {
             }
             TunnelLog.add("自检 DNS: www.baidu.com -> \(ip)")
 
-            for (idx, name) in cands {
-                let ok = Socks5Router.tcpProbe(host: ip, port: 443, ifIndex: idx)
-                TunnelLog.add("自检 绑\(name)#\(idx) 连 \(ip):443 -> \(ok ? "通" : "断")")
-            }
             let unbound = Socks5Router.tcpProbe(host: ip, port: 443, ifIndex: 0)
-            TunnelLog.add("自检 不绑网卡 连 \(ip):443 -> \(unbound ? "通" : "断")")
-
-            self.probeEgress()
+            TunnelLog.add("自检 裸socket 连 \(ip):443 -> \(unbound ? "通" : "断")")
 
             // 上游服务器 TCP + SOCKS5 握手
             let fd = self.connectAny(host: self.upstreamHost, port: self.upstreamPort, preferBound: false)
@@ -430,7 +425,22 @@ final class Socks5Router {
     }
 
     private func connectDirect(host: String, port: UInt16) -> Int32 {
-        connectAny(host: host, port: port, preferBound: true)
+        // 兜底防回环雪崩：万一某版系统行为不同、直连包又被打回隧道，
+        // 这里把并发直连卡在上限内，保证规则线路（走服务器）永远拿得到会话。
+        statLock.lock()
+        if inflightDirect >= 300 {
+            statLock.unlock()
+            lastConnectErr = EMFILE
+            return -1
+        }
+        inflightDirect += 1
+        statLock.unlock()
+        defer {
+            statLock.lock()
+            inflightDirect -= 1
+            statLock.unlock()
+        }
+        return connectAny(host: host, port: port, preferBound: true)
     }
 
     /// preferBound = true：直连目标优先绑物理网卡（绕开自己的隧道），失败再不绑重试。
@@ -445,32 +455,24 @@ final class Socks5Router {
             return -1
         }
         defer { freeaddrinfo(res) }
-        ensureEgress()
-        let bound = egressIf
-
-        let order: [Int32] = preferBound ? [bound, 0] : [0, bound]
-        var tries: [Int32] = [order[0]]
-        if order[1] != order[0] { tries.append(order[1]) }
-        for ifIdx in tries {
-            var p: UnsafeMutablePointer<addrinfo>? = first
-            var used = 0
-            while let cur = p, used < 2 {
-                used += 1
-                if let fd = tryConnect(cur, boundIf: ifIdx) { lastConnectErr = 0; return fd }
-                p = cur.pointee.ai_next
-            }
+        _ = preferBound
+        // 一律不绑网卡。依据 Apple DTS 的明确说明（forums.developer.apple.com 714370）：
+        // NE 进程自己发起的连接由系统 NECP 机制保证“不回环进本隧道”，所以裸 socket 直连
+        // 本身就是走物理网络；反过来强行 IP_BOUND_IF 到物理网卡不会生效，只会让连接空等
+        // 3.5 秒后失败 —— 这就是“连上了却整机啥都不通”的直接原因。
+        var p: UnsafeMutablePointer<addrinfo>? = first
+        var used = 0
+        while let cur = p, used < 2 {
+            used += 1
+            if let fd = tryConnect(cur) { lastConnectErr = 0; return fd }
+            p = cur.pointee.ai_next
         }
         return -1
     }
 
-    private func tryConnect(_ cur: UnsafeMutablePointer<addrinfo>, boundIf: Int32) -> Int32? {
+    private func tryConnect(_ cur: UnsafeMutablePointer<addrinfo>) -> Int32? {
         let fd = socket(cur.pointee.ai_family, cur.pointee.ai_socktype, cur.pointee.ai_protocol)
         if fd < 0 { return nil }
-        // 关键：绑到实测能通的物理网卡，否则 socket 会被系统再塞回本隧道形成死循环
-        if boundIf > 0 && cur.pointee.ai_family == AF_INET {
-            var idx = boundIf
-            _ = setsockopt(fd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &idx, socklen_t(MemoryLayout<Int32>.size))
-        }
         let flags = fcntl(fd, F_GETFL, 0)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         let rc = connect(fd, cur.pointee.ai_addr, cur.pointee.ai_addrlen)
@@ -587,21 +589,15 @@ final class Socks5Router {
     // MARK: - UDP ASSOCIATE（直连中转）
 
     private func udpAssociate(_ client: Int32) {
-        ensureEgress()
-        let egressIf = self.egressIf
-        // ufd：对公网发 UDP 的出口（绑物理网卡，否则会被系统塞回隧道形成回环）
+        // ufd：对公网发 UDP 的出口，裸 socket（NECP 保证不回环）
         let ufd = socket(AF_INET, SOCK_DGRAM, 0)
-        // ufdLocal：回包给 hev（目标 127.0.0.1）用，不能绑物理网卡
+        // ufdLocal：回包给 hev（目标 127.0.0.1）用
         let ufdLocal = socket(AF_INET, SOCK_DGRAM, 0)
         if ufd < 0 || ufdLocal < 0 {
             if ufd >= 0 { close(ufd) }
             if ufdLocal >= 0 { close(ufdLocal) }
             _ = writeAll(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
-        }
-        if egressIf > 0 {
-            var idx = egressIf
-            _ = setsockopt(ufd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &idx, socklen_t(MemoryLayout<Int32>.size))
         }
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
