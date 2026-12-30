@@ -254,7 +254,7 @@ final class VPNManager: ObservableObject {
         }
         if status != .connected {
             let dbg = VPNManager.readTunnelDebug()
-            if !dbg.isEmpty { diagText = "隧道日志：\n" + dbg; return }
+            if !dbg.isEmpty { diagText = "隧道日志：\n" + dbg; UIPasteboard.general.string = diagText; return }
         }
         if diagText == nil { diagText = "读取中…" }
         var replied = false
@@ -264,6 +264,7 @@ final class VPNManager: ObservableObject {
                 DispatchQueue.main.async {
                     if let d = data, let s = String(data: d, encoding: .utf8) {
                         self?.diagText = s
+                        UIPasteboard.general.string = s
                     } else {
                         self?.diagText = "扩展没回数据，再点一次刷新"
                     }
