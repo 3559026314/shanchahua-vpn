@@ -1,7 +1,7 @@
 import Foundation
 import NetworkExtension
 import Darwin
-import Tun2SocksKit
+import HevSocks5Tunnel
 
 /// 分流隧道（纯 TCP 转发，不做任何 TLS/SSL 拦截）：
 /// 1. 系统 DNS 本地解析名单域名 → 只把这些 IP 的路由收进隧道，其余流量完全不进隧道；
@@ -143,7 +143,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         running = false
         refreshTimer?.cancel()
         refreshTimer = nil
-        Socks5Tunnel.quit()
+        HevTunnel.quit()
         Socks5Router.shared.stop()
         relaysLock.lock()
         let all = Array(relays.values)
@@ -396,7 +396,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let t0 = Date()
-            let code = Socks5Tunnel.run(withConfig: .string(content: cfg))
+            let code = HevTunnel.run(config: cfg)
             let dt = Date().timeIntervalSince(t0)
             NSLog("hev 退出 code=\(code) 运行 \(Int(dt))s")
             // 引擎没起来（拿不到 utun fd / 配置被拒）就立刻断掉 VPN，
