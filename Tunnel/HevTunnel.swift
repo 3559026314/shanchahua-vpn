@@ -8,6 +8,9 @@ import HevSocks5Tunnel
 /// 需要时让它退出。不用 SPM，静态库随供应商 xcframework 一起链接进 appex。
 enum HevTunnel {
 
+    /// Darwin 的 CTLIOCGINFO（_IOWR('N', 3, struct ctl_info)），Swift 里没有导入，这里写死。
+    private static let ctliocginfo: UInt = 0xC064_4E03
+
     /// 遍历 fd 找 NE 的 utun 控制 socket，拿到的 fd 就可以直接给 hev 读写。
     private static func tunnelFileDescriptor() -> Int32? {
         var ctlInfo = ctl_info()
@@ -29,7 +32,7 @@ enum HevTunnel {
                 continue
             }
             if ctlInfo.ctl_id == 0 {
-                ret = ioctl(fd, CTLIOCGINFO, &ctlInfo)
+                ret = ioctl(fd, ctliocginfo, &ctlInfo)
                 if ret != 0 {
                     continue
                 }
