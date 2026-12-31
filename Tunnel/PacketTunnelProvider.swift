@@ -320,23 +320,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let ips = routed
         routeLock.unlock()
 
-        // 6.0.3 那版的形态：只把「名单域名解析出的 IP」＋「17500 会出现的地址段」收进隧道，
-        // 别的流量一概不进隧道（走系统原生，原样不动），所以不写 0.0.0.0/0，也不写排除表。
-        var includes: [NEIPv4Route] = []
+        // 按用户要求：10.x ~ 255.x 全部收进来（等价于整个 IPv4 空间，用 0/1 + 128/1 两半表达）。
+        // 收进来之后在连接层按端口分：目的端口 17500 走服务器，其它端口本机直连。
+        var includes: [NEIPv4Route] = [
+            NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
+            NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")
+        ]
+        // 名单域名解析出的 /32 一并保留
         for ip in ips where ip.contains(".") {
             includes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
         }
-        for cidr in PacketTunnelProvider.bulkRoutes {
+        v4.includedRoutes = includes
+        // 必须排除的：服务器自己（否则连服务器会被自己吞掉）、回环、局域网、链路本地、组播
+        var excluded: [NEIPv4Route] = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
+        for cidr in ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                     "169.254.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "255.255.255.255/32"] {
             let seg = cidr.split(separator: "/")
             if seg.count == 2, let prefix = Int(seg[1]) {
-                includes.append(NEIPv4Route(destinationAddress: String(seg[0]),
+                excluded.append(NEIPv4Route(destinationAddress: String(seg[0]),
                                             subnetMask: PacketTunnelProvider.mask(for: prefix)))
             }
         }
-        // 名单一个都没解析出来也不去抢全量路由：只留 17500 段，等定时解析补上名单
-        v4.includedRoutes = includes
-        // 服务器自己绝不进隧道，否则连服务器这一步会被自己吞掉
-        v4.excludedRoutes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
+        v4.excludedRoutes = excluded
         settings.ipv4Settings = v4
 
         // 把 IPv6 关进隧道并丢弃：手机一旦有 IPv6 就会优先走 IPv6（百度有 AAAA），
@@ -374,7 +379,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startHev() {
         Socks5Router.shared.stop()
         hevExitInfo = "未启用（走 packetFlow + Relay，同 6.0.3）"
-        TunnelLog.add("转发：packetFlow + Relay（名单IP + 17500段接管，其余不进隧道）")
+        TunnelLog.add("转发：packetFlow + Relay（10~255 全段接管，17500 走服务器，其余直连，DNS 直发）")
         readLoop()
     }
 
@@ -393,11 +398,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if proto == 6 {
             handleTCP(b, ihl, end, srcIP, dstIP)
         } else if proto == 17 {
-            // UDP 不进隧道；名单内 UDP 回 ICMP，让 QUIC 快速回落到 TCP
+            // 全段接管之后 DNS 也进了隧道，必须自己发出去，否则整机解析不了域名（表现就是全都打不开）
             udpDropped += 1
             if end >= ihl + 4 {
                 let dport = UInt16(b[ihl + 2]) << 8 | UInt16(b[ihl + 3])
-                if dport == 443 || dport == 80 || dport == 853 {
+                if dport == 53 {
+                    forwardUDP(b, ihl, end, srcIP, dstIP)
+                } else if dport == 443 || dport == 80 || dport == 853 {
                     sendICMPUnreachable(b, ihl, end, srcIP, dstIP)
                 }
             }
