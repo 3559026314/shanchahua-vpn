@@ -3,14 +3,14 @@
 <plist version="1.0">
 <dict>
 	<key>application-identifier</key>
-	<string>com.hetaoA.vpn</string>
+	<string>com.heitaoA.vpn</string>
 	<key>com.apple.developer.networking.networkextension</key>
 	<array>
 		<string>packet-tunnel-provider</string>
 	</array>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.com.hetaoA.vpn</string>
+		<string>group.com.heitaoA.vpn</string>
 	</array>
 	<key>com.apple.developer.siri</key>
 	<true/>

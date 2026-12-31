@@ -1,4 +1,4 @@
-﻿import SwiftUI
+import SwiftUI
 
 /// 启动页：黑底 + 金色缺口光环 + 圆角图标 + 「黑桃A♠」标题 + 三段加载指示
 struct LaunchView: View {
@@ -6,7 +6,7 @@ struct LaunchView: View {
     @State private var dash: Int = 0
     @State private var timer: Timer?
 
-    private let accent = Color(red: 0.95, green: 0.78, blue: 0.38)     // 亮金
+    private let accent = Color(red: 0.98, green: 0.80, blue: 0.36)     // 亮金
     private let accentDeep = Color(red: 0.72, green: 0.50, blue: 0.12) // 暗金
 
     var body: some View {

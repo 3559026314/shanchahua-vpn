@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 纯注入版：只留最小集合。免费 Apple ID / 自签工具会用自己的 profile 覆盖，
+	     关键只有一条——包名要和 profile 里的 App ID 一致（或用通配 *），否则 hotd0g 会报 4097 -->
+	<key>application-identifier</key>
+	<string>com.shanchahua.inject</string>
+	<key>get-task-allow</key>
+	<true/>
+</dict>
+</plist>

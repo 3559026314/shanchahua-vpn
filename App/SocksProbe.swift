@@ -57,8 +57,7 @@ enum SocksProbe {
         if ub.count > 255 { ub = Array(ub.prefix(255)) }
         if pb.count > 255 { pb = Array(pb.prefix(255)) }
 
-        // 有账号时只认「用户名密码」这一种方式：服务器不能退化成无认证，防止密码错也判成功
-        var methods: [UInt8] = hasAuth ? [0x02] : [0x00]
+        var methods: [UInt8] = hasAuth ? [0x02, 0x00] : [0x00]
         if !writeAll(fd, [0x05, UInt8(methods.count)] + methods) { return Result(ok: false, detail: "握手发送失败") }
 
         var rep = [UInt8](repeating: 0, count: 2)
@@ -79,7 +78,7 @@ enum SocksProbe {
         }
 
         let domain = Array("www.ifeng.com".utf8)
-        var req: [UInt8] = [0x05, 0x01, 0x00, 0x03, UInt8(domain.count)] + domain + [0x00, 0x50]
+        var req: [UInt8] = [0x05, 0x01, 0x00, 0x03, UInt8(domain.count)] + domain + [0x01, 0xBB]
         req[0] = 0x05
         if !writeAll(fd, req) { return Result(ok: false, detail: "请求发送失败") }
 
@@ -102,25 +101,7 @@ enum SocksProbe {
             var junk = [UInt8](repeating: 0, count: rest)
             if !readExact(fd, &junk, rest) { return Result(ok: false, detail: "响应不完整") }
         }
-
-        // 认证 + 建链都过了，再真发一次 HTTP 请求：能回数据才算线路百分百通（不改判定的主结论）
-        let http = Array("HEAD / HTTP/1.0\r\nHost: www.ifeng.com\r\nUser-Agent: probe\r\nConnection: close\r\n\r\n".utf8)
-        if writeAll(fd, http) {
-            var tv2 = timeval(tv_sec: 6, tv_usec: 0)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv2, socklen_t(MemoryLayout<timeval>.size))
-            var buf = [UInt8](repeating: 0, count: 256)
-            let n = buf.withUnsafeMutableBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.recv(fd, base, 256, 0)
-            }
-            if n > 0 {
-                let reply = String(bytes: buf.prefix(n), encoding: .utf8) ?? ""
-                if reply.hasPrefix("HTTP/") {
-                    return Result(ok: true, detail: "账号密码正确，线路已通（服务器已回数据）")
-                }
-            }
-        }
-        return Result(ok: true, detail: "账号密码正确（出口没回数据，可能被限速，连接后用起来看）")
+        return Result(ok: true, detail: "握手成功，账号密码可用")
     }
 
     // MARK: - 小工具

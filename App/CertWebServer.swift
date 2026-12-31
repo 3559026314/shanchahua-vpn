@@ -1,4 +1,4 @@
-﻿import Foundation
+import Foundation
 import Network
 
 /// 在 127.0.0.1 上起一个一次性 HTTP 服务，把包里的 sxm666.cer 提供给 Safari 下载安装。

@@ -1,6 +1,6 @@
 name: ShanChaHua
 options:
-  bundleIdPrefix: com.hetaoA
+  bundleIdPrefix: com.heitaoA
   deploymentTarget:
     iOS: "15.0"
   createIntermediateGroups: true
@@ -23,11 +23,13 @@ targets:
           - "Info.plist"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.hetaoA.vpn
+        PRODUCT_BUNDLE_IDENTIFIER: com.shanchahua.vpn
         PRODUCT_NAME: ShanChaHua
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/App.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridging-Header.h
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) NOINJECT"
     dependencies:
       - target: ShanChaHuaTunnel
         embed: true
@@ -43,7 +45,7 @@ targets:
           - "Info.plist"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.hetaoA.vpn.pt
+        PRODUCT_BUNDLE_IDENTIFIER: com.shanchahua.vpn.tunnel
         PRODUCT_NAME: ShanChaHuaTunnel
         INFOPLIST_FILE: Tunnel/Info.plist
         CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel.entitlements

@@ -1,8 +1,15 @@
-﻿import SwiftUI
+import SwiftUI
 
 @main
 struct ShanChaHuaApp: App {
     @State private var ready = false
+
+    init() {
+        // 子进程模式：命中就直接干活并退出，不进 UI
+        #if !NOINJECT
+        HelperMode.runIfNeeded()
+        #endif
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -17,9 +24,9 @@ struct ShanChaHuaApp: App {
                 }
             }
             .onAppear {
-                // 启动页只占 0.6s：先把界面亮出来，真实状态用轮询补上，不干等
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                    withAnimation(.easeOut(duration: 0.25)) {
+                // 只停 0.9s，界面立刻跟上，不再干等 2.4 秒
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                    withAnimation(.easeOut(duration: 0.28)) {
                         ready = true
                     }
                 }
