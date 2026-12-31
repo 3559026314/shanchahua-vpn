@@ -1,7 +1,6 @@
 ﻿import Foundation
 import NetworkExtension
 import UIKit
-import Darwin
 
 /// 全局 TUN 模式：用 NETunnelProviderManager 拉起 PacketTunnel 扩展，
 /// 账号密码通过 providerConfiguration 传给扩展。
@@ -63,47 +62,6 @@ final class VPNManager: ObservableObject {
     var host: String { return VPNManager.defaultHost }
     var port: Int { return VPNManager.defaultPort }
 
-    /// App 侧先把名单域名解析成「IP|域名」清单，再交给扩展。
-    /// 扩展进程里的 getaddrinfo 在隧道接管之后很可能解析不出来，那样路由表就是空的，
-    /// 规则域名全部落到直连分支，表现就是“明明配了名单却一点不走服务器”。
-    static func resolveSpec(_ domains: [String], budget: Double = 2.0) -> String {
-        let lock = NSLock()
-        var pairs: [String] = []
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            for d in domains {
-                var hints = addrinfo()
-                hints.ai_family = AF_INET
-                hints.ai_socktype = SOCK_STREAM
-                var res: UnsafeMutablePointer<addrinfo>?
-                guard getaddrinfo(d, nil, &hints, &res) == 0, let first = res else { continue }
-                defer { freeaddrinfo(first) }
-                var cur: UnsafeMutablePointer<addrinfo>? = first
-                var got = 0
-                while let p = cur, got < 4 {
-                    got += 1
-                    cur = p.pointee.ai_next
-                    guard p.pointee.ai_family == AF_INET, let sa = p.pointee.ai_addr else { continue }
-                    var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                    if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
-                        let s = String(cString: buf)
-                        lock.lock()
-                        if !pairs.contains(s + "|" + d) { pairs.append(s + "|" + d) }
-                        lock.unlock()
-                    }
-                }
-            }
-            group.leave()
-        }
-        _ = group.wait(timeout: .now() + budget)
-        lock.lock()
-        let out = pairs.joined(separator: ",")
-        lock.unlock()
-        return out
-    }
-
     // MARK: - 读取/创建配置
 
     func load(then done: (() -> Void)? = nil) {
@@ -145,9 +103,6 @@ final class VPNManager: ObservableObject {
             "blockv6": blockV6 ? "1" : "0"
         ]
         if !user.isEmpty { cfg["username"] = user }
-        // 名单域名在 App 里先解析好再交给扩展（扩展自己的 DNS 在隧道起来后可能解析不出来）
-        let spec = VPNManager.resolveSpec(VPNManager.defaultDomains)
-        if !spec.isEmpty { cfg["ips"] = spec }
         proto.providerConfiguration = cfg
         proto.username = user
         return proto
@@ -291,90 +246,65 @@ final class VPNManager: ObservableObject {
     }
 
 
-    /// 向隧道要一份诊断。先无条件把扩展写的日志文件读出来显示（不依赖隧道回应），
-    /// 再尝试问一次扩展追加运行态信息。
+    /// 向隧道要一份诊断：收了几个 IP、解析几条、最近代理了谁
     func fetchDiag(retry: Bool = true) {
-        let fileLog = VPNManager.readTunnelDebug()
-        if !fileLog.isEmpty {
-            diagText = fileLog
-            UIPasteboard.general.string = fileLog
-        } else {
-            diagText = diagText ?? "读取中…"
-        }
-
-        guard let session = manager?.connection as? NETunnelProviderSession, status == .connected else {
-            if fileLog.isEmpty {
-                diagText = status == .connected ? "日志文件是空的：扩展可能没跑起来" : "VPN 没连上，先连接再看"
-                UIPasteboard.general.string = diagText
-            }
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            diagText = "隧道还没起来"
             return
         }
-        guard retry || diagText == nil else { return }
+        if status != .connected {
+            let dbg = VPNManager.readTunnelDebug()
+            if !dbg.isEmpty { diagText = "隧道日志：\n" + dbg; return }
+        }
+        if diagText == nil { diagText = "读取中…" }
         var replied = false
         do {
             try session.sendProviderMessage(Data("diag".utf8)) { [weak self] data in
                 replied = true
                 DispatchQueue.main.async {
-                    guard let self = self else { return }
                     if let d = data, let s = String(data: d, encoding: .utf8) {
-                        let merged = (fileLog.isEmpty ? "" : fileLog + "\n") + s
-                        self.diagText = merged
-                        UIPasteboard.general.string = merged
-                    } else if fileLog.isEmpty {
-                        self.diagText = "扩展没回数据（扩展可能已经退出，或系统没把消息送进去）"
-                        UIPasteboard.general.string = self.diagText
+                        self?.diagText = s
+                    } else {
+                        self?.diagText = "扩展没回数据，再点一次刷新"
                     }
                 }
             }
         } catch {
-            if fileLog.isEmpty { diagText = "读取失败：\(error.localizedDescription)" }
+            diagText = "读取失败：\(error.localizedDescription)"
             return
         }
+        // 扩展偶尔第一次不回，1.5 秒后自动再问一次
         if retry {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self = self else { return }
-                if !replied { self.fetchDiag(retry: false) }
+                if !replied { self?.fetchDiag(retry: false) }
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                if !replied, self?.diagText == "读取中…" {
+                    self?.diagText = "扩展没回应：确认 VPN 是「已连接」再点刷新"
+                }
             }
         }
     }
 
-    /// 读扩展留下的启动日志：先读绝对路径文件，再看 App Group，最后扫扩展容器 tmp
+    /// 读扩展留下的启动日志：先看 App Group 共享偏好，读不到就扫扩展容器 tmp 文件
     static func readTunnelDebug() -> String {
+        if let s = UserDefaults(suiteName: "group.com.hetaoA.vpn")?.string(forKey: "tunnel_dbg"), !s.isEmpty {
+            return s
+        }
+        var out = ""
         let fm = FileManager.default
-        var parts: [String] = []
-        for p in ["/var/mobile/Library/Caches/scvpn_dbg.txt",
-                  "/private/var/mobile/Library/Caches/scvpn_dbg.txt"] {
-            if let s = try? String(contentsOfFile: p, encoding: .utf8), !s.isEmpty {
-                parts.append(s)
-                break
-            }
-        }
-        for p in ["/var/mobile/Library/Caches/scvpn_hev.log",
-                  "/private/var/mobile/Library/Caches/scvpn_hev.log"] {
-            if let s = try? String(contentsOfFile: p, encoding: .utf8), !s.isEmpty {
-                let tail = s.count > 1200 ? String(s.suffix(1200)) : s
-                parts.append("— hev 引擎日志（末尾）—\n" + tail)
-                break
-            }
-        }
-        if parts.isEmpty {
-            if let s = UserDefaults(suiteName: "group.com.hetaoA.vpn")?.string(forKey: "tunnel_dbg"), !s.isEmpty {
-                parts.append(s)
-            }
-        }
-        if parts.isEmpty {
-            for base in ["/private/var/mobile/Containers/Data/PluginKitPlugin",
-                         "/private/var/containers/Data/PluginKitPlugin"] {
-                guard let dirs = try? fm.contentsOfDirectory(atPath: base) else { continue }
-                for d in dirs {
-                    let p = base + "/" + d + "/tmp/sc_dbg.txt"
-                    if let s = try? String(contentsOfFile: p, encoding: .utf8), !s.isEmpty {
-                        parts.append("[\(d.prefix(8))]\n" + s)
-                    }
+        for base in ["/private/var/mobile/Containers/Data/PluginKitPlugin",
+                     "/private/var/containers/Data/PluginKitPlugin"] {
+            guard let dirs = try? fm.contentsOfDirectory(atPath: base) else { continue }
+            for d in dirs {
+                let p = base + "/" + d + "/tmp/sc_dbg.txt"
+                if let s = try? String(contentsOfFile: p, encoding: .utf8), !s.isEmpty {
+                    out += "[\(d.prefix(8))]\n" + s
                 }
             }
         }
-        return parts.joined(separator: "\n")
+        return out
     }
 
     static func topViewController() -> UIViewController? {
