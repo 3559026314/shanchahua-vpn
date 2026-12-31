@@ -376,9 +376,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         v4.includedRoutes = includes
         // 服务器自己绝不进隧道，否则连服务器这一步会被自己吞掉
         // 必须排除：服务器自己、内网、回环、组播保留、运营商级 NAT、各类测试段
+        // 注意：不能排除 10.0.0.0/8 —— 它会盖住隧道自己的 10.8.0.0/24，隧道刚建好就被撤销（秒断）
         var excludes: [NEIPv4Route] = [
             NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255"),
-            NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
             NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0"),
             NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
             NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
