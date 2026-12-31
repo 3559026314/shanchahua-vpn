@@ -34,12 +34,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 所以把 Charles 里 17500 出现过的段合并成几个大块；目标 IP 再换，只要还在这几家
     /// 运营商的地址块里就能命中。块内非 17500 的端口照样本机直连，不影响别的流量。
     static let bulkRoutes: [String] = [
-        "101.91.0.0/16", "101.226.0.0/16",
-        "117.128.0.0/10",
-        "117.224.0.0/11",
-        "183.192.0.0/14",
-        "223.167.0.0/16",
-        "61.151.0.0/16"
+        // 17500 只按端口判断是做不到的（iOS 路由没有端口这一层），
+        // 所以把 Charles 里出现过的××运营商整块 /8 全收进来：
+        // 块内 17500 走服务器，块内其它端口照旧本机直连，块外的流量压根不进隧道。
+        "101.0.0.0/8",
+        "117.0.0.0/8",
+        "183.0.0.0/8",
+        "223.0.0.0/8",
+        "61.0.0.0/8",
+        "39.0.0.0/8",
+        "116.0.0.0/8"
     ]
 
 
@@ -264,8 +268,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 名单域名的解析结果同步给路由器：这些 IP 照旧走服务器（域名在这层已经变成 IP）
         Socks5Router.shared.proxyIPs = Set(merged)
 
-        guard force || changed else { return }
-        // 全量接管后路由不再需要变化，避免重复 setTunnelNetworkSettings 打扰 hev 的 fd
+        guard changed, running else { return }
+        // 这版名单靠 /32 路由进隧道，IP 变了必须把新路由下发给系统，否则新解析出的 IP 收不进来
+        DispatchQueue.global().async { [weak self] in
+            guard let self = self, self.running else { return }
+            self.setTunnelNetworkSettings(self.buildSettings()) { err in
+                if err == nil { TunnelLog.add("路由已更新：\(merged.count) 条") }
+            }
+        }
     }
 
     /// 这个目标 IP 属于名单里的哪个域名（发给服务器用域名，服务器自己解析）
@@ -309,28 +319,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         routeLock.lock()
         let ips = routed
         routeLock.unlock()
-        _ = ips
 
-        // 全量接管 IPv4：所有连接都进 lwIP，由端口规则决定走服务器还是直连。
-        // 端口判断在 Socks5Router 里做，系统路由这一层不需要（也没法）写端口。
-        v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "0.0.0.0")]
-        var excluded = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
-        // DNS 服务器直连，解析不经过隧道
-        for dns in ["223.5.5.5", "119.29.29.29"] {
-            excluded.append(NEIPv4Route(destinationAddress: dns, subnetMask: "255.255.255.255"))
+        // 6.0.3 那版的形态：只把「名单域名解析出的 IP」＋「17500 会出现的地址段」收进隧道，
+        // 别的流量一概不进隧道（走系统原生，原样不动），所以不写 0.0.0.0/0，也不写排除表。
+        var includes: [NEIPv4Route] = []
+        for ip in ips where ip.contains(".") {
+            includes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
         }
-        // tun-excluded-routes（照小火箭配置）：局域网与保留段不进隧道
-        for cidr in ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-                     "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
-                     "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
-                     "224.0.0.0/4", "255.255.255.255/32"] {
+        for cidr in PacketTunnelProvider.bulkRoutes {
             let seg = cidr.split(separator: "/")
             if seg.count == 2, let prefix = Int(seg[1]) {
-                excluded.append(NEIPv4Route(destinationAddress: String(seg[0]),
+                includes.append(NEIPv4Route(destinationAddress: String(seg[0]),
                                             subnetMask: PacketTunnelProvider.mask(for: prefix)))
             }
         }
-        v4.excludedRoutes = excluded
+        // 名单一个都没解析出来也不去抢全量路由：只留 17500 段，等定时解析补上名单
+        v4.includedRoutes = includes
+        // 服务器自己绝不进隧道，否则连服务器这一步会被自己吞掉
+        v4.excludedRoutes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
         settings.ipv4Settings = v4
 
         // 把 IPv6 关进隧道并丢弃：手机一旦有 IPv6 就会优先走 IPv6（百度有 AAAA），
@@ -367,8 +373,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 而 6.1.7 这版实测除 17500 以外都正常，所以这里回到它的形态。
     private func startHev() {
         Socks5Router.shared.stop()
-        hevExitInfo = "未启用（走 packetFlow + Relay，同 6.1.7）"
-        TunnelLog.add("转发：packetFlow + Relay（不启 hev / 不启垫片）")
+        hevExitInfo = "未启用（走 packetFlow + Relay，同 6.0.3）"
+        TunnelLog.add("转发：packetFlow + Relay（名单IP + 17500段接管，其余不进隧道）")
         readLoop()
     }
 
