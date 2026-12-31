@@ -39,6 +39,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return parts.joined(separator: ".")
     }
 
+    /// 直连段（按第一段列出）：这些段的流量一律不走服务器，走手机自己原本的网络。
+    /// 用户点名的是 17500 那批 IP：50-80 / 101-102 / 104-126 / 128-150 / 173-190 / 200-223。
+    static let directFirstOctets: [Int] = {
+        var out: [Int] = []
+        func add(_ a: Int, _ b: Int) { if a <= b { out += Array(a...b) } }
+        add(50, 80)
+        add(101, 102)
+        add(104, 126)
+        add(128, 150)
+        add(173, 190)
+        add(200, 223)
+        return out
+    }()
+
     /// 把一条规则展开成要解析的主机名
     static func candidates(for rule: String) -> [String] {
         if rule.hasPrefix("*.") {
@@ -290,11 +304,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 同 6.0.3：只把「名单域名解析出的 IP」收进隧道，块外流量根本不进隧道。
         var includes: [NEIPv4Route] = []
         for ip in ips where ip.contains(".") {
+            // 直连段的地址不进隧道（见 directFirstOctets）
+            if let head = ip.split(separator: ".").first,
+               let first = Int(String(head)),
+               PacketTunnelProvider.directFirstOctets.contains(first) { continue }
             includes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
         }
         v4.includedRoutes = includes
-        // 服务器自己绝不进隧道，否则连服务器这一步会被自己吞掉
-        let excludes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
+        // 服务器自己绝不进隧道，否则连服务器这一步会被自己吞掉；
+        // 后面那些是「直连」段：17500 那批 IP 所在的整段一律不接管，走手机自己原本的路。
+        var excludes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
+        for o in PacketTunnelProvider.directFirstOctets {
+            excludes.append(NEIPv4Route(destinationAddress: "\(o).0.0.0", subnetMask: "255.0.0.0"))
+        }
         v4.excludedRoutes = excludes
         settings.ipv4Settings = v4
 
