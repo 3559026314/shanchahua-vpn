@@ -906,28 +906,32 @@ final class Relay {
     /// 目标地址落在 includedRoutes 内的直连如果直接发，会被本隧道再抓回去形成回环，
     /// 所以这类直连必须先绑到物理网卡上，让它从原生出口出去。
     static func physicalInterfaceIndex() -> UInt32 {
-        if cachedIfIndex != 0 { return cachedIfIndex }
+        if PacketTunnelProvider.cachedIfIndex != 0 { return PacketTunnelProvider.cachedIfIndex }
         var addrs: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addrs) == 0, let first = addrs else { return 0 }
-        defer { freeifaddrs(addrs) }
+        guard getifaddrs(&addrs) == 0 else { return 0 }
+        guard let head = addrs else { return 0 }
+        defer { freeifaddrs(head) }
+        let upMask: UInt32 = 0x1
+        let loopMask: UInt32 = 0x8
         var fallback: UInt32 = 0
-        var p: UnsafeMutablePointer<ifaddrs>? = first
-        while let cur = p {
-            defer { p = cur.pointee.ifa_next }
-            let flags = cur.pointee.ifa_flags
-            guard flags & UInt32(IFF_UP) != 0, flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
-            guard let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
-            let name = String(cString: cur.pointee.ifa_name)
-            guard name.hasPrefix("en") || name.hasPrefix("pdp_ip") else { continue }
-            let idx = if_nametoindex(cur.pointee.ifa_name)
+        var cur: UnsafeMutablePointer<ifaddrs>? = head
+        while let p = cur {
+            cur = p.pointee.ifa_next
+            let flags = p.pointee.ifa_flags
+            if flags & upMask == 0 || flags & loopMask != 0 { continue }
+            guard let sa = p.pointee.ifa_addr else { continue }
+            if sa.pointee.sa_family != UInt8(AF_INET) { continue }
+            let name = String(cString: p.pointee.ifa_name)
+            if !name.hasPrefix("en") && !name.hasPrefix("pdp_ip") { continue }
+            let idx = if_nametoindex(p.pointee.ifa_name)
             if idx == 0 { continue }
             if name.hasPrefix("en") {
-                cachedIfIndex = idx
+                PacketTunnelProvider.cachedIfIndex = idx
                 return idx
             }
             if fallback == 0 { fallback = idx }
         }
-        cachedIfIndex = fallback
+        PacketTunnelProvider.cachedIfIndex = fallback
         return fallback
     }
 
@@ -946,7 +950,7 @@ final class Relay {
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             if bindIface {
-                var idx = PacketTunnelProvider.physicalInterfaceIndex()
+                var idx = Relay.physicalInterfaceIndex()
                 if idx != 0 {
                     // 25 = IP_BOUND_IF，把 socket 钉在物理网卡上
                     setsockopt(s, IPPROTO_IP, 25, &idx, socklen_t(MemoryLayout<UInt32>.size))
