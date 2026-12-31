@@ -279,42 +279,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - 隧道设置
 
-    /// 找一个真实的物理出口网卡（Wi-Fi 优先 en0，其次其它 en*，再蜂窝 pdp_ip*），
-    /// 直连兜底时用它做 IP_BOUND_IF，避免包又回到隧道里形成回环。
-    static func physicalInterfaceIndex() -> Int32? {
-        var first: UnsafeMutablePointer<ifaddrs>? = nil
-        guard getifaddrs(&first) == 0, let head = first else { return nil }
-        defer { freeifaddrs(first) }
-
-        var best: (score: Int, index: Int32)? = nil
-        var cur: UnsafeMutablePointer<ifaddrs>? = head
-        while let p = cur {
-            defer { cur = p.pointee.ifa_next }
-            guard let sa = p.pointee.ifa_addr else { continue }
-            if sa.pointee.sa_family != UInt8(AF_INET) { continue }
-            if (p.pointee.ifa_flags & UInt32(IFF_UP)) == 0 { continue }
-            let name = String(cString: p.pointee.ifa_name)
-            if name.hasPrefix("lo") || name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("tap") { continue }
-
-            var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
-            let ip = String(cString: buf)
-            if ip.hasPrefix("10.8.0.") { continue }   // 隧道自己的地址
-            if ip.hasPrefix("127.") { continue }
-
-            let score: Int
-            if name == "en0" { score = 0 }
-            else if name.hasPrefix("en") { score = 1 }
-            else if name.hasPrefix("pdp_ip") { score = 2 }
-            else { score = 3 }
-            let idx = Int32(if_nametoindex(p.pointee.ifa_name))
-            if idx == 0 { continue }
-            if best == nil || score < best!.score { best = (score, idx) }
-        }
-        return best?.index
-    }
-
     private func buildSettings() -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: socksHost)
 
@@ -458,7 +422,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard let self = self else { return }
                 let ok = r.connectSocks(host: self.socksHost, port: self.socksPort,
                                         user: self.socksUser, pass: self.socksPass)
-                if ok || r.connectDirect() {
+                if ok {
                     r.sendSYNACK()
                     r.startReadLoop()
                 } else {
@@ -763,7 +727,7 @@ final class Relay {
 
     func connectSocks(host: String, port: UInt16, user: String, pass: String) -> Bool {
         // 第一次用域名做 CONNECT（服务器端按域名自己解析，最稳）；失败再退回目标 IP 试一次
-        // （少数服务端只接受 ATYP=IP）。两次都失败就交给直连兜底。
+        // （少数服务端只接受 ATYP=IP）。
         for attempt in 0..<2 {
             let s = socket(AF_INET, SOCK_STREAM, 0)
             if s < 0 { return false }
@@ -795,67 +759,6 @@ final class Relay {
         }
         return false
     }
-
-    /// 最后兜底：不走服务器，直接从物理网卡把这个 TCP 流转发出去（绑网卡，避免又咬回隧道）
-    func connectDirect() -> Bool {
-        guard let idx = PacketTunnelProvider.physicalInterfaceIndex() else { return false }
-        let s = socket(AF_INET, SOCK_STREAM, 0)
-        if s < 0 { return false }
-        var index = idx
-        setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 6, tv_usec: 0)
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        var noSigPipe: Int32 = 1
-        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var nodelay: Int32 = 1
-        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, socklen_t(MemoryLayout<Int32>.size))
-
-        let dstText = ipString(serverIP)
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = serverPort.bigEndian
-        guard inet_pton(AF_INET, dstText, &addr.sin_addr) == 1 else { close(s); return false }
-
-        let origFlags = fcntl(s, F_GETFL, 0)
-        _ = fcntl(s, F_SETFL, origFlags | O_NONBLOCK)
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        var ok = false
-        if rc == 0 {
-            ok = true
-        } else if errno == EINPROGRESS {
-            var wfds = fd_set()
-            withUnsafeMutablePointer(to: &wfds) { memset($0, 0, MemoryLayout<fd_set>.size) }
-            let wi = Int(s) / 32
-            let wb = Int32(1) << (Int(s) % 32)
-            withUnsafeMutablePointer(to: &wfds) { p in
-                p.withMemoryRebound(to: Int32.self, capacity: 32) { $0[wi] |= wb }
-            }
-            var wt = timeval(tv_sec: 6, tv_usec: 0)
-            let sel = select(s + 1, nil, &wfds, nil, &wt)
-            if sel > 0 {
-                var soErr: Int32 = 0
-                var elen = socklen_t(MemoryLayout<Int32>.size)
-                getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &elen)
-                ok = (soErr == 0)
-            }
-        }
-        _ = fcntl(s, F_SETFL, origFlags)
-        if !ok { close(s); return false }
-
-        lock.lock()
-        fd = s
-        let dead = closed
-        lock.unlock()
-        if dead { close(s); return false }
-        TunnelLog.add("relay \(targetDomain ?? ipString(serverIP)) -> \(dstText):\(serverPort) via direct(if \(index))")
-        return true
-    }
-
 
     // MARK: 服务端 → 客户端
 
