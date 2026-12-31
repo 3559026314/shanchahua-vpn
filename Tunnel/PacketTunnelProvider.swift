@@ -26,16 +26,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                       "p", "q", "w", "e", "f", "g", "h", "i", "j", "o", "tongji", "sp", "nsclick"]
     ]
 
-    /// 按端口分流：这些目的端口即使不在域名名单里也走代理（对应大厅配置的 DST-PORT,17500,PROXY）
-    static let proxyPorts: Set<UInt16> = [17500]
-
-    /// 6.0.3 的形态：默认一个网段都不收，只收名单域名解析出来的 IP。
-    /// 要按 IP 段（比如 17500 命中过的运营商段）收进隧道，由 App 在 providerConfiguration
-    /// 里传 ipranges（逗号分隔 CIDR），这里直接用；连接代码不动。
-    static var bulkRoutes: [String] = []
-
-    /// 额外要排除出隧道的地址（段加速时用来把 DNS 留在外面，避免解析被吞）
-    static var extraExcludes: [String] = []
+    /// 6.0.3 的形态：只收名单域名解析出来的 IP，一个额外网段都不收。
 
 
     static func mask(for prefix: Int) -> String {
@@ -99,18 +90,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if !list.isEmpty { domains = list }
             }
             if let b = cfg["blockv6"] as? String { blockV6 = (b != "0") }
-            if let ranges = cfg["ipranges"] as? String, !ranges.isEmpty {
-                let list = ranges.split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { $0.contains("/") }
-                PacketTunnelProvider.bulkRoutes = list
-            }
-            if let ex = cfg["excludes"] as? String, !ex.isEmpty {
-                let list = ex.split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { $0.contains("/") }
-                PacketTunnelProvider.extraExcludes = list
-            }
         }
 
         TunnelLog.clear()
@@ -308,29 +287,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let ips = routed
         routeLock.unlock()
 
-        // 同 6.0.3：只把「名单域名解析出的 IP」收进隧道（默认零网段）；
-        // 配了 ipranges 才额外把这些 CIDR 收进来。块外流量根本不进隧道。
+        // 同 6.0.3：只把「名单域名解析出的 IP」收进隧道，块外流量根本不进隧道。
         var includes: [NEIPv4Route] = []
-        for cidr in PacketTunnelProvider.bulkRoutes {
-            let seg = cidr.split(separator: "/")
-            if seg.count == 2, let prefix = Int(seg[1]) {
-                includes.append(NEIPv4Route(destinationAddress: String(seg[0]),
-                                            subnetMask: PacketTunnelProvider.mask(for: prefix)))
-            }
-        }
         for ip in ips where ip.contains(".") {
             includes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
         }
         v4.includedRoutes = includes
         // 服务器自己绝不进隧道，否则连服务器这一步会被自己吞掉
-        var excludes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
-        for cidr in PacketTunnelProvider.extraExcludes {
-            let seg = cidr.split(separator: "/")
-            if seg.count == 2, let prefix = Int(seg[1]) {
-                excludes.append(NEIPv4Route(destinationAddress: String(seg[0]),
-                                            subnetMask: PacketTunnelProvider.mask(for: prefix)))
-            }
-        }
+        let excludes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
         v4.excludedRoutes = excludes
         settings.ipv4Settings = v4
 
