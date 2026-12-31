@@ -3,8 +3,8 @@ import UIKit
 
 /// 主界面：黑金配色，一屏看完全部状态
 ///  · 顶部：Logo + 名称 + 设置入口
-///  · 中部：连接状态卡（前台自动刷新，切后台停轮询，回前台立刻对齐）
-///  · 底部：一键连接、验证账号、规则档位、证书引导
+///  · 中部：连接状态卡、账号密码卡（直接在主界面输入）
+///  · 底部：一键连接、验证账号、证书引导
 struct ContentView: View {
     @ObservedObject private var vpn = VPNManager.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -12,6 +12,10 @@ struct ContentView: View {
     @State private var showCert = false
     @State private var showSettings = false
     @State private var showProbe = false
+
+    @State private var user = ""
+    @State private var pass = ""
+    @State private var savedTip = false
 
     private let gold = Color(red: 0.95, green: 0.78, blue: 0.38)
     private let goldDeep = Color(red: 0.72, green: 0.50, blue: 0.12)
@@ -25,9 +29,9 @@ struct ContentView: View {
                 VStack(spacing: 16) {
                     header
                     statusCard
+                    accountCard
                     connectButton
                     quickRow
-                    rulesCard
                     certCard
                     footer
                 }
@@ -42,6 +46,8 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            user = vpn.user
+            pass = vpn.pass
             vpn.beginPolling()
         }
         .onDisappear {
@@ -100,8 +106,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("黑桃A♠")
                     .font(.system(size: 24, weight: .heavy))
-                    .foregroundStyle(LinearGradient(colors: [gold, goldDeep],
-                                                    startPoint: .top, endPoint: .bottom))
+                    .foregroundColor(gold)
                 Text("纯 VPN · 只转名单流量")
                     .font(.system(size: 11))
                     .foregroundColor(Color.white.opacity(0.42))
@@ -160,10 +165,87 @@ struct ContentView: View {
                     .stroke(vpn.isOn ? gold.opacity(0.42) : Color.white.opacity(0.08), lineWidth: 1))
     }
 
+    // MARK: - 账号密码（主页直接输入）
+
+    private var accountCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "person.crop.circle")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(gold)
+                Text("账号 / 密码")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.78))
+                Spacer()
+                if savedTip {
+                    Text("已保存")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(gold.opacity(0.9))
+                }
+            }
+
+            HStack(spacing: 10) {
+                TextField("账号", text: $user)
+                    .keyboardType(.asciiCapable)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .font(.system(size: 14))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 42)
+                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(Color.white.opacity(0.06)))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Color.white.opacity(0.09), lineWidth: 1))
+
+                SecureField("密码", text: $pass)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .font(.system(size: 14))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 42)
+                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(Color.white.opacity(0.06)))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Color.white.opacity(0.09), lineWidth: 1))
+
+                Button(action: saveAccount) {
+                    Text("保存")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(ink)
+                        .frame(width: 62, height: 42)
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(LinearGradient(colors: [gold, goldDeep],
+                                                             startPoint: .topLeading, endPoint: .bottomTrailing)))
+                }
+                .buttonStyle(PlainButtonStyle())
+            }
+
+            Text("只存在本机；改完保存，再点一次「一键连接」生效。")
+                .font(.system(size: 10))
+                .foregroundColor(Color.white.opacity(0.32))
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(Color.white.opacity(0.055)))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(Color.white.opacity(0.08), lineWidth: 1))
+    }
+
+    private func saveAccount() {
+        vpn.saveCredentials(user: user, pass: pass)
+        savedTip = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { savedTip = false }
+    }
+
     // MARK: - 主按钮
 
     private var connectButton: some View {
-        Button(action: { vpn.toggle() }) {
+        Button(action: {
+            vpn.saveCredentials(user: user, pass: pass)
+            vpn.toggle()
+        }) {
             HStack(spacing: 8) {
                 if vpn.busy || vpn.status == .connecting || vpn.status == .disconnecting {
                     ProgressView()
@@ -206,6 +288,7 @@ struct ContentView: View {
         HStack(spacing: 12) {
             smallButton(title: vpn.probing ? "验证中…" : "验证账号",
                         icon: "person.badge.key.fill") {
+                vpn.saveCredentials(user: user, pass: pass)
                 vpn.testCredentials()
             }
             .disabled(vpn.probing)
@@ -229,58 +312,6 @@ struct ContentView: View {
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(Color.white.opacity(0.09), lineWidth: 1))
             .foregroundColor(Color.white.opacity(0.82))
-        }
-        .buttonStyle(PlainButtonStyle())
-    }
-
-    // MARK: - 规则档位
-
-    private var rulesCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("规则")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Color.white.opacity(0.75))
-                Spacer()
-                Text(vpn.fullRules ? "完整（含 down 下载域）" : "精简（不含 down）")
-                    .font(.system(size: 11))
-                    .foregroundColor(gold.opacity(0.85))
-            }
-
-            HStack(spacing: 8) {
-                ruleChip("精简", on: !vpn.fullRules) { setFull(false) }
-                ruleChip("完整", on: vpn.fullRules) { setFull(true) }
-            }
-
-            Text("名单里的站点的 TCP 全交给服务器转发，名单之外的流量一点不进隧道，DNS 也不改。")
-                .font(.system(size: 11))
-                .foregroundColor(Color.white.opacity(0.38))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(16)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(Color.white.opacity(0.05)))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1))
-    }
-
-    private func setFull(_ full: Bool) {
-        guard vpn.fullRules != full else { return }
-        vpn.fullRules = full
-        if vpn.isOn { vpn.start() }
-    }
-
-    private func ruleChip(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .frame(maxWidth: .infinity)
-                .frame(height: 38)
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(on ? gold.opacity(0.18) : Color.white.opacity(0.04)))
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(on ? gold.opacity(0.55) : Color.white.opacity(0.07), lineWidth: 1))
-                .foregroundColor(on ? gold : Color.white.opacity(0.5))
         }
         .buttonStyle(PlainButtonStyle())
     }
@@ -348,7 +379,7 @@ struct ContentView: View {
     }
 }
 
-// MARK: - 证书引导
+// MARK: - 证书引导（提示文字照抄 6.0.3 那版）
 
 private struct CertSheet: View {
     let onInstall: () -> Void
@@ -372,13 +403,17 @@ private struct CertSheet: View {
                         .foregroundColor(gold)
                 }
 
-                step("1", "点下面「一键安装证书」，Safari 会下载描述文件")
-                step("2", "设置 → 通用 → VPN与设备管理 → 点这个证书 → 安装")
-                step("3", "设置 → 通用 → 关于本机 → 证书信任设置 → 打开开关")
+                step("1", "设置 → 通用 → VPN与设备管理 → 点这个证书安装")
+                step("2", "设置 → 通用 → 关于本机 → 证书信任设置 → 打开开关")
 
-                Text("装完点「我已安装完成」。不装也能正常连接，只是抓不到 HTTPS 内容。")
+                Text("首次会弹「添加 VPN 配置」，点允许")
                     .font(.system(size: 11))
-                    .foregroundColor(Color.white.opacity(0.4))
+                    .foregroundColor(Color.white.opacity(0.42))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("不装也能正常连接，只是抓不到 HTTPS 内容。")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color.white.opacity(0.35))
                     .fixedSize(horizontal: false, vertical: true)
 
                 Spacer()
@@ -428,17 +463,13 @@ private struct CertSheet: View {
     }
 }
 
-// MARK: - 设置
+// MARK: - 设置（只留服务器地址，端口不再显示）
 
 private struct SettingsSheet: View {
     @Environment(\.presentationMode) private var presentation
     @ObservedObject private var vpn = VPNManager.shared
 
     @State private var host = ""
-    @State private var port = ""
-    @State private var user = ""
-    @State private var pass = ""
-    @State private var segments = false
 
     private let gold = Color(red: 0.95, green: 0.78, blue: 0.38)
     private let ink = Color(red: 0.05, green: 0.05, blue: 0.04)
@@ -460,24 +491,8 @@ private struct SettingsSheet: View {
                     }
 
                     field("服务器地址", $host, placeholder: VPNManager.defaultHost, keyboard: .URL)
-                    field("端口", $port, placeholder: "\(VPNManager.defaultPort)", keyboard: .numberPad)
-                    field("账号", $user, placeholder: "账号", keyboard: .default)
-                    secureField("密码", $pass)
 
-                    Toggle(isOn: $segments) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("段加速（17500 段）")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.white)
-                            Text("把 17500 出现过的运营商整段收进隧道，同时把常用 DNS 留在外面")
-                                .font(.system(size: 10))
-                                .foregroundColor(Color.white.opacity(0.4))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .toggleStyle(SwitchToggleStyle(tint: gold))
-
-                    Text("改完保存后重新点一次「一键连接」才生效。")
+                    Text("账号和密码回主页填；端口已固定，不用管。")
                         .font(.system(size: 10))
                         .foregroundColor(Color.white.opacity(0.35))
 
@@ -500,18 +515,12 @@ private struct SettingsSheet: View {
         .preferredColorScheme(.dark)
         .onAppear {
             host = vpn.host
-            port = "\(vpn.port)"
-            user = vpn.user
-            pass = vpn.pass
-            segments = vpn.portSegmentsOn
         }
     }
 
     private func save() {
-        let p = Int(port) ?? VPNManager.defaultPort
         vpn.saveEndpoint(host: host.isEmpty ? VPNManager.defaultHost : host,
-                         port: (p > 0 && p < 65536) ? p : VPNManager.defaultPort,
-                         user: user, pass: pass, segments: segments)
+                         user: vpn.user, pass: vpn.pass)
         presentation.wrappedValue.dismiss()
     }
 
@@ -523,25 +532,6 @@ private struct SettingsSheet: View {
                 .foregroundColor(Color.white.opacity(0.45))
             TextField(placeholder, text: binding)
                 .keyboardType(keyboard)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
-                .font(.system(size: 14))
-                .foregroundColor(.white)
-                .padding(.horizontal, 12)
-                .frame(height: 42)
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(Color.white.opacity(0.06)))
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(Color.white.opacity(0.09), lineWidth: 1))
-        }
-    }
-
-    private func secureField(_ title: String, _ binding: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.45))
-            SecureField(title, text: binding)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
                 .font(.system(size: 14))
