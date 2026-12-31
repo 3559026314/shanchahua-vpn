@@ -362,71 +362,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - hev(lwIP) 引擎
 
-    /// 主通道：hev 直接读写 utun fd；备通道：拿不到 fd 时改用 packetFlow + Relay。
-    /// 以前只起 hev，一旦它没抢到 fd（系统版本/安装方式一变就会发生），隧道里就没人读包，
-    /// 表现就是“显示已连接但整机断网”。现在加兜底，谁在读包至少有一个人在读。
+    /// 和 6.1.7 那版一样：只用扩展自己的 TCP 栈（packetFlow + Relay）转发。
+    /// 不启 hev、不启本地垫片 —— 那条路上出现过“抢同一个 utun fd / 垫片卡死”导致整机断网，
+    /// 而 6.1.7 这版实测除 17500 以外都正常，所以这里回到它的形态。
     private func startHev() {
-        let router = Socks5Router.shared
-        router.upstreamHost = socksHost
-        router.upstreamPort = socksPort
-        router.upstreamUser = socksUser
-        router.upstreamPass = socksPass
-        router.proxyPorts = PacketTunnelProvider.proxyPorts
-        var doms: [String] = []
-        for rule in domains {
-            var d = rule.trimmingCharacters(in: .whitespaces)
-            if d.hasPrefix("*.") { d = String(d.dropFirst(2)) }
-            if !d.isEmpty && !doms.contains(d) { doms.append(d) }
-        }
-        router.proxyDomains = doms
-
-        let lp = router.start()
-        TunnelLog.add("router start port=\(lp)")
-        if lp == 0 {
-            hevExitInfo = "router 起不来(port=0)，改用 Relay"
-            readLoop()
-            return
-        }
-        NSLog("Socks5Router 监听 127.0.0.1:\(lp)")
-
-        let cfg = """
-        tunnel:
-          mtu: 1400
-          icmp: 'off'
-        socks5:
-          port: \(lp)
-          address: 127.0.0.1
-          udp: 'udp'
-        misc:
-          task-stack-size: 24576
-          tcp-buffer-size: 4096
-          max-session-count: 768
-          connect-timeout: 5000
-          read-write-timeout: 60000
-          log-file: stderr
-          log-level: error
-          limit-nofile: 65535
-        """
-
-        hevExitInfo = "启动中…"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let t0 = Date()
-            let code = HevTunnel.run(config: cfg)
-            let dt = Date().timeIntervalSince(t0)
-            let info = "退出 code=\(code) 跑了\(String(format: "%.2f", dt))s fd=\(HevTunnel.lastFD)"
-            TunnelLog.add("hev " + info)
-            NSLog("hev 退出 code=\(code) 运行 \(Int(dt))s")
-            DispatchQueue.main.async { self?.hevExitInfo = info }
-        }
-
-        // 6 秒后还在跑但一直没拿到 fd → 说明没人读包，切到 Relay 兜底
-        DispatchQueue.global().asyncAfter(deadline: .now() + 6) { [weak self] in
-            guard let self = self, self.running else { return }
-            if HevTunnel.lastFD < 0 {
-                TunnelLog.add("hev 未拿到 fd，启用 Relay 兜底")
-                self.readLoop()
-            }
-        }
+        Socks5Router.shared.stop()
+        hevExitInfo = "未启用（走 packetFlow + Relay，同 6.1.7）"
+        TunnelLog.add("转发：packetFlow + Relay（不启 hev / 不启垫片）")
+        readLoop()
     }
 
     private func handlePacket(_ data: Data) {
