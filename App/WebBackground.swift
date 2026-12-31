@@ -1,4 +1,4 @@
-﻿import SwiftUI
+import SwiftUI
 import WebKit
 
 /// 动态背景：WKWebView 跑 canvas 动画（纯黑底 + 两团缓慢游走的金色光晕 + 金色尘埃）
@@ -47,12 +47,12 @@ struct WebBackground: UIViewRepresentable {
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
     <style>
-      html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#04050a;}
+      html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#050403;}
       body::before{
         content:"";position:fixed;inset:0;
         background:
-          radial-gradient(120% 80% at 50% -10%, rgba(110,150,232,0.20) 0%, rgba(4,5,10,0) 60%),
-          linear-gradient(180deg,#080a12 0%,#05060c 50%,#030308 100%);
+          radial-gradient(120% 80% at 50% -10%, rgba(232,196,110,0.20) 0%, rgba(5,4,3,0) 60%),
+          linear-gradient(180deg,#0b0906 0%,#060504 50%,#030302 100%);
         z-index:0;
       }
       body::after{
@@ -95,9 +95,9 @@ struct WebBackground: UIViewRepresentable {
 
         function orb(cx, cy, rad, alpha){
           var g = x.createRadialGradient(cx, cy, 0, cx, cy, rad);
-          g.addColorStop(0, 'rgba(120,170,240,' + alpha + ')');
-          g.addColorStop(0.45, 'rgba(62,96,196,' + (alpha * 0.35) + ')');
-          g.addColorStop(1, 'rgba(8,10,20,0)');
+          g.addColorStop(0, 'rgba(240,204,120,' + alpha + ')');
+          g.addColorStop(0.45, 'rgba(196,152,62,' + (alpha * 0.35) + ')');
+          g.addColorStop(1, 'rgba(20,16,8,0)');
           x.fillStyle = g;
           x.beginPath();
           x.arc(cx, cy, rad, 0, 6.2832);
@@ -128,7 +128,7 @@ struct WebBackground: UIViewRepresentable {
             var al = p.a * (0.55 + 0.45 * Math.sin(tt * (p.sp + 0.4) + p.ph));
             x.beginPath();
             x.arc(xx, yy, p.r, 0, 6.2832);
-            x.fillStyle = 'rgba(128,180,242,' + al.toFixed(3) + ')';
+            x.fillStyle = 'rgba(242,208,128,' + al.toFixed(3) + ')';
             x.fill();
           }
 
@@ -136,7 +136,7 @@ struct WebBackground: UIViewRepresentable {
           x.beginPath();
           x.moveTo(0, h - 1);
           x.lineTo(w, h - 1);
-          x.strokeStyle = 'rgba(80,130,214,0.12)';
+          x.strokeStyle = 'rgba(214,170,80,0.12)';
           x.lineWidth = 1 * dpr;
           x.stroke();
         }

@@ -68,7 +68,7 @@ struct ContentView: View {
                 .frame(width: 38, height: 38)
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
-                Text("网易云")
+                Text("黑桃A♠")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundColor(.white)
             }
@@ -126,7 +126,7 @@ struct ContentView: View {
     private var statusColor: Color {
         switch vpn.status {
         case .connected: return Color(red: 0.30, green: 0.85, blue: 0.55)
-        case .connecting, .reasserting, .disconnecting: return Color(red: 0.35, green: 0.62, blue: 1.0)
+        case .connecting, .reasserting, .disconnecting: return Color(red: 1.0, green: 0.72, blue: 0.25)
         default: return Color.white.opacity(0.35)
         }
     }
@@ -160,13 +160,13 @@ struct ContentView: View {
                         LinearGradient(
                             gradient: Gradient(colors: vpn.isBusyState
                                 ? [Color(red: 0.85, green: 0.30, blue: 0.38), Color(red: 0.62, green: 0.16, blue: 0.32)]
-                                : [Color(red: 0.42, green: 0.62, blue: 1.0), Color(red: 0.30, green: 0.42, blue: 0.98)]),
+                                : [Color(red: 0.98, green: 0.82, blue: 0.36), Color(red: 0.70, green: 0.48, blue: 0.10)]),
                             startPoint: .leading,
                             endPoint: .trailing
                         )
                     )
             )
-            .shadow(color: Color(red: 0.35, green: 0.45, blue: 1.0).opacity(0.35), radius: 14, x: 0, y: 6)
+            .shadow(color: Color(red: 0.85, green: 0.66, blue: 0.28).opacity(0.35), radius: 14, x: 0, y: 6)
         }
         .buttonStyle(PlainButtonStyle())
     }
@@ -177,7 +177,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: "person.crop.circle")
-                    .foregroundColor(Color(red: 0.42, green: 0.62, blue: 1.0))
+                    .foregroundColor(Color(red: 0.95, green: 0.78, blue: 0.38))
                 Text("账号设置")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white)
@@ -200,7 +200,7 @@ struct ContentView: View {
                     .keyboardType(.asciiCapable)
                     .font(.system(size: 15))
                     .foregroundColor(.white)
-                    .accentColor(Color(red: 0.42, green: 0.62, blue: 1.0))
+                    .accentColor(Color(red: 0.95, green: 0.78, blue: 0.38))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 11)
@@ -217,7 +217,7 @@ struct ContentView: View {
                     .disableAutocorrection(true)
                     .font(.system(size: 15))
                     .foregroundColor(.white)
-                    .accentColor(Color(red: 0.42, green: 0.62, blue: 1.0))
+                    .accentColor(Color(red: 0.95, green: 0.78, blue: 0.38))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 11)
@@ -235,7 +235,7 @@ struct ContentView: View {
                 }) {
                     Text("验证账号")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Color(red: 0.72, green: 0.85, blue: 1.0))
+                        .foregroundColor(Color(red: 0.95, green: 0.90, blue: 0.74))
                         .padding(.horizontal, 13)
                         .padding(.vertical, 6)
                         .background(Capsule().fill(Color.white.opacity(0.08)))
@@ -249,7 +249,7 @@ struct ContentView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 7)
-                        .background(Capsule().fill(Color(red: 0.30, green: 0.50, blue: 1.0).opacity(0.85)))
+                        .background(Capsule().fill(Color(red: 0.78, green: 0.58, blue: 0.20).opacity(0.85)))
                 }
                 .buttonStyle(PlainButtonStyle())
             }
@@ -287,7 +287,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Image(systemName: "globe.asia.australia.fill")
-                    .foregroundColor(Color(red: 0.42, green: 0.62, blue: 1.0))
+                    .foregroundColor(Color(red: 0.95, green: 0.78, blue: 0.38))
                 Text("连接说明")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white)
@@ -301,7 +301,7 @@ struct ContentView: View {
 
             Text("名单之外的流量不进隧道，游戏、直播、下载都不受影响。")
                 .font(.system(size: 10))
-                .foregroundColor(Color(red: 0.35, green: 0.62, blue: 1.0).opacity(0.85))
+                .foregroundColor(Color(red: 1.0, green: 0.72, blue: 0.25).opacity(0.85))
                 .padding(.top, 2)
         }
         .padding(14)
@@ -313,9 +313,9 @@ struct ContentView: View {
         HStack(alignment: .top, spacing: 8) {
             Text(n)
                 .font(.system(size: 10, weight: .bold))
-                .foregroundColor(Color(red: 0.62, green: 0.78, blue: 1.0))
+                .foregroundColor(Color(red: 0.92, green: 0.84, blue: 0.62))
                 .frame(width: 17, height: 17)
-                .background(Circle().fill(Color(red: 0.42, green: 0.62, blue: 1.0).opacity(0.20)))
+                .background(Circle().fill(Color(red: 0.95, green: 0.78, blue: 0.38).opacity(0.20)))
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.system(size: 12, weight: .semibold))
@@ -356,7 +356,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 Image(systemName: "square.and.arrow.down.on.square.fill")
-                    .foregroundColor(Color(red: 0.62, green: 0.52, blue: 1.0))
+                    .foregroundColor(Color(red: 0.92, green: 0.74, blue: 0.35))
                 Text("资源注入")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white)
@@ -391,7 +391,7 @@ struct ContentView: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 13)
                             .padding(.vertical, 6)
-                            .background(Capsule().fill(Color(red: 0.42, green: 0.36, blue: 0.95).opacity(injectBusy ? 0.35 : 0.90)))
+                            .background(Capsule().fill(Color(red: 0.72, green: 0.52, blue: 0.14).opacity(injectBusy ? 0.35 : 0.90)))
                     }
                     .buttonStyle(PlainButtonStyle())
                     .disabled(injectBusy)
@@ -472,7 +472,7 @@ struct ContentView: View {
                 }) {
                     Text("诊断")
                         .font(.system(size: 10))
-                        .foregroundColor(Color(red: 0.55, green: 0.80, blue: 1.0))
+                        .foregroundColor(Color(red: 0.88, green: 0.78, blue: 0.52))
                         .underline()
                 }
                 .buttonStyle(PlainButtonStyle())
@@ -481,7 +481,7 @@ struct ContentView: View {
                     Button(action: { showCarrierPicker = true }) {
                         Text("选载体文件夹")
                             .font(.system(size: 10))
-                            .foregroundColor(Color(red: 0.45, green: 0.62, blue: 1.0))
+                            .foregroundColor(Color(red: 0.85, green: 0.72, blue: 0.30))
                             .underline()
                     }
                     .buttonStyle(PlainButtonStyle())
@@ -636,7 +636,7 @@ struct ContentView: View {
 
     private var certSheet: some View {
         ZStack {
-            Color(red: 0.07, green: 0.08, blue: 0.11).ignoresSafeArea()
+            Color(red: 0.05, green: 0.045, blue: 0.035).ignoresSafeArea()
 
             VStack(spacing: 16) {
                 Capsule()
@@ -719,7 +719,7 @@ struct ContentView: View {
                 Button(action: { vpn.fetchDiag() }) {
                     Text("刷新")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Color(red: 0.72, green: 0.85, blue: 1.0))
+                        .foregroundColor(Color(red: 0.95, green: 0.90, blue: 0.74))
                         .padding(.horizontal, 13)
                         .padding(.vertical, 5)
                         .background(Capsule().fill(Color.white.opacity(0.08)))
@@ -740,9 +740,9 @@ struct ContentView: View {
     private func certStep(_ n: String, _ text: String) -> some View {        HStack(alignment: .top, spacing: 9) {
             Text(n)
                 .font(.system(size: 10, weight: .bold))
-                .foregroundColor(Color(red: 0.62, green: 0.78, blue: 1.0))
+                .foregroundColor(Color(red: 0.92, green: 0.84, blue: 0.62))
                 .frame(width: 17, height: 17)
-                .background(Circle().fill(Color(red: 0.42, green: 0.62, blue: 1.0).opacity(0.20)))
+                .background(Circle().fill(Color(red: 0.95, green: 0.78, blue: 0.38).opacity(0.20)))
             Text(text)
                 .font(.system(size: 12))
                 .foregroundColor(Color.white.opacity(0.75))
@@ -787,13 +787,13 @@ struct ContentView: View {
                 Text("跳转验证")
                     .font(.system(size: 15, weight: .semibold))
             }
-            .foregroundColor(Color(red: 0.62, green: 0.78, blue: 1.0))
+            .foregroundColor(Color(red: 0.92, green: 0.84, blue: 0.62))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 13)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.07)))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color(red: 0.45, green: 0.62, blue: 1.0).opacity(0.35), lineWidth: 1)
+                    .stroke(Color(red: 0.85, green: 0.68, blue: 0.32).opacity(0.35), lineWidth: 1)
             )
         }
         .buttonStyle(PlainButtonStyle())
@@ -801,7 +801,7 @@ struct ContentView: View {
 
     private var footer: some View {
         VStack(spacing: 5) {
-            Text("网易云")
+            Text("黑桃A♠")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(Color.white.opacity(0.28))
             Text("Network Extension")
