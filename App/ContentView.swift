@@ -1,4 +1,5 @@
 ﻿import SwiftUI
+import UIKit
 
 /// 主界面：黑金配色，一屏看完全部状态
 ///  · 顶部：Logo + 名称 + 设置入口
@@ -77,7 +78,7 @@ struct ContentView: View {
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
 
-            RadialGradient(colors: [gold.opacity(vpn.isOn ? 0.16 : 0.08), .clear],
+            RadialGradient(colors: [gold.opacity(vpn.isOn ? 0.16 : 0.08), Color.clear],
                            center: .init(x: 0.5, y: 0.26),
                            startRadius: 8, endRadius: 320)
                 .ignoresSafeArea()
@@ -193,7 +194,7 @@ struct ContentView: View {
                     .stroke(vpn.isOn ? gold.opacity(0.45) : Color.clear, lineWidth: 1)
             )
             .foregroundColor(vpn.isOn ? gold : ink)
-            .shadow(color: vpn.isOn ? .clear : gold.opacity(0.28), radius: 14, y: 5)
+            .shadow(color: vpn.isOn ? Color.clear : gold.opacity(0.28), radius: 14, y: 5)
         }
         .buttonStyle(PlainButtonStyle())
         .disabled(vpn.busy && !vpn.isOn)
