@@ -1,6 +1,6 @@
 name: ShanChaHua
 options:
-  bundleIdPrefix: com.heitaoA
+  bundleIdPrefix: com.yingdi
   deploymentTarget:
     iOS: "15.0"
   createIntermediateGroups: true
@@ -23,7 +23,7 @@ targets:
           - "Info.plist"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.heitaoA.vpn
+        PRODUCT_BUNDLE_IDENTIFIER: com.yingdi.vpn
         PRODUCT_NAME: ShanChaHua
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/App.entitlements
@@ -45,7 +45,7 @@ targets:
           - "Info.plist"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.heitaoA.vpn.tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: com.yingdi.vpn.tunnel
         PRODUCT_NAME: ShanChaHuaTunnel
         INFOPLIST_FILE: Tunnel/Info.plist
         CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel.entitlements

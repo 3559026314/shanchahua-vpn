@@ -7,13 +7,13 @@ import UIKit
 final class VPNManager: ObservableObject {
     static let shared = VPNManager()
 
-    static let providerBundleId = "com.heitaoA.vpn.tunnel"
+    static let providerBundleId = "com.yingdi.vpn.tunnel"
     static let defaultHost = "103.236.55.246"
     static let defaultPort = 1080
 
     /// 分流名单：只有这些域名的流量走服务器，其余全部直连
     static let defaultDomains = [
-        "www.ifeng.com",
+        "www.sogou.com",
         "nj.cschannel.anticheatexpert.com",
         "down.anticheatexpert.com"
     ]
@@ -31,7 +31,7 @@ final class VPNManager: ObservableObject {
     @Published var blockV6: Bool = (UserDefaults.standard.object(forKey: "block_v6") as? Bool) ?? false {
         didSet { UserDefaults.standard.set(blockV6, forKey: "block_v6") }
     }
-    let verifyURL = URL(string: "https://www.ifeng.com")!
+    let verifyURL = URL(string: "https://www.sogou.com")!
     private var probing = false
     private var watchdog: DispatchWorkItem?
 
@@ -127,7 +127,7 @@ final class VPNManager: ObservableObject {
         load { [weak self] in
             guard let self = self, let m = self.manager else { self?.busy = false; return }
             m.protocolConfiguration = self.buildProtocol()
-            m.localizedDescription = "黑桃A♠"
+            m.localizedDescription = "影帝"
             m.isEnabled = true
             m.saveToPreferences { error in
                 DispatchQueue.main.async {
