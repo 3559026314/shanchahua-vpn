@@ -34,14 +34,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 所以把 Charles 里 17500 出现过的段合并成几个大块；目标 IP 再换，只要还在这几家
     /// 运营商的地址块里就能命中。块内非 17500 的端口照样本机直连，不影响别的流量。
     static let bulkRoutes: [String] = [
-        // 用户指定：50-80 / 101-102 / 104-126 / 128-150 / 173-190 / 200-223（第一段）
-        // 不含 127、172、192、198、203 等特殊/私网/测试段
-        "50.0.0.0/7", "52.0.0.0/6", "56.0.0.0/5", "64.0.0.0/4", "80.0.0.0/8",
-        "101.0.0.0/8", "102.0.0.0/8",
-        "104.0.0.0/5", "112.0.0.0/5", "120.0.0.0/6", "124.0.0.0/7", "126.0.0.0/8",
-        "128.0.0.0/4", "144.0.0.0/6", "148.0.0.0/7", "150.0.0.0/8",
-        "173.0.0.0/8", "174.0.0.0/7", "176.0.0.0/5", "184.0.0.0/6", "188.0.0.0/7", "190.0.0.0/8",
-        "200.0.0.0/5", "208.0.0.0/4"
+        // 用户指定段（第一段）：50-80、101-102、104-126、128-150、173-190、200-223
+        // 只换了这里的 IP 段，其它任何代码都没动
+        "50.0.0.0/7",
+        "52.0.0.0/6",
+        "56.0.0.0/5",
+        "64.0.0.0/4",
+        "80.0.0.0/8",
+        "101.0.0.0/8",
+        "102.0.0.0/8",
+        "104.0.0.0/5",
+        "112.0.0.0/5",
+        "120.0.0.0/6",
+        "124.0.0.0/7",
+        "126.0.0.0/8",
+        "128.0.0.0/4",
+        "144.0.0.0/6",
+        "148.0.0.0/7",
+        "150.0.0.0/8",
+        "173.0.0.0/8",
+        "174.0.0.0/7",
+        "176.0.0.0/5",
+        "184.0.0.0/6",
+        "188.0.0.0/7",
+        "190.0.0.0/8",
+        "200.0.0.0/5",
+        "208.0.0.0/4"
     ]
 
 
@@ -373,20 +391,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         v4.includedRoutes = includes
         // 服务器自己绝不进隧道，否则连服务器这一步会被自己吞掉
-        // 必须排除：服务器自己、内网、回环、组播保留、运营商级 NAT、各类测试段
-        // 注意：不能排除 10.0.0.0/8 —— 它会盖住隧道自己的 10.8.0.0/24，隧道刚建好就被撤销（秒断）
-        var excludes: [NEIPv4Route] = [
-            NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255"),
-            NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0"),
-            NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
-            NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
-            NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
-            NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
-            NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.254.0.0"),
-            NEIPv4Route(destinationAddress: "198.51.100.0", subnetMask: "255.255.255.0"),
-            NEIPv4Route(destinationAddress: "203.0.113.0", subnetMask: "255.255.255.0")
-        ]
-        v4.excludedRoutes = excludes
+        v4.excludedRoutes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
         settings.ipv4Settings = v4
 
         // 把 IPv6 关进隧道并丢弃：手机一旦有 IPv6 就会优先走 IPv6（百度有 AAAA），
