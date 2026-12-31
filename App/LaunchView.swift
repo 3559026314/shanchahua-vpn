@@ -1,21 +1,21 @@
-﻿import SwiftUI
+import SwiftUI
 
-/// 启动页：黑底 + 金色缺口光环 + 圆角图标 + 「影帝」标题 + 三段加载指示
+/// 启动页：黑底 + 金色缺口光环 + 圆角图标 + 「黑桃A♠」标题 + 三段加载指示
 struct LaunchView: View {
     @State private var spin: Double = 0
     @State private var dash: Int = 0
     @State private var timer: Timer?
 
-    private let accent = Color(red: 0.42, green: 0.62, blue: 1.0)     // 亮金
-    private let accentDeep = Color(red: 0.30, green: 0.40, blue: 0.95) // 暗金
+    private let accent = Color(red: 0.98, green: 0.80, blue: 0.36)     // 亮金
+    private let accentDeep = Color(red: 0.72, green: 0.50, blue: 0.12) // 暗金
 
     var body: some View {
         ZStack {
             RadialGradient(
                 gradient: Gradient(colors: [
-                    Color(red: 0.09, green: 0.10, blue: 0.16),
-                    Color(red: 0.07, green: 0.08, blue: 0.11),
-                    Color(red: 0.01, green: 0.01, blue: 0.03)
+                    Color(red: 0.10, green: 0.09, blue: 0.06),
+                    Color(red: 0.05, green: 0.045, blue: 0.035),
+                    Color(red: 0.01, green: 0.01, blue: 0.01)
                 ]),
                 center: .center,
                 startRadius: 40,
@@ -68,7 +68,7 @@ struct LaunchView: View {
                 }
 
                 VStack(spacing: 10) {
-                    Text("影帝")
+                    Text("黑桃A♠")
                         .font(.system(size: 34, weight: .heavy))
                         .foregroundStyle(
                             LinearGradient(colors: [accent, accentDeep],

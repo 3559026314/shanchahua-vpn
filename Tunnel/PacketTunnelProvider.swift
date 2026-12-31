@@ -15,7 +15,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// 分流名单（来自大厅配置里的 DOMAIN,...,PROXY 部分）；支持 *.xxx.com 通配
     static let defaultDomains = [
-                "www.sogou.com",
+                "www.ifeng.com",
         "nj.cschannel.anticheatexpert.com",
         "down.anticheatexpert.com"
     ]
@@ -75,7 +75,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return [rule]
     }
 
-    private var socksHost = "103.236.55.246"
+    private var socksHost = "47.96.182.95"
     private var socksPort: UInt16 = 1080
     private var socksUser = ""
     private var socksPass = ""
