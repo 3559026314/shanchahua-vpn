@@ -1,7 +1,6 @@
 import Foundation
 import NetworkExtension
 import Darwin
-import HevSocks5Tunnel
 
 /// 分流隧道（纯 TCP 转发，不做任何 TLS/SSL 拦截）：
 /// 1. 系统 DNS 本地解析名单域名 → 只把这些 IP 的路由收进隧道，其余流量完全不进隧道；
@@ -30,84 +29,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 按端口分流：这些目的端口即使不在域名名单里也走代理（对应大厅配置的 DST-PORT,17500,PROXY）
     static let proxyPorts: Set<UInt16> = [17500]
 
-    /// 17500 用的目标段：iOS 的路由只能按 IP 段匹配，没法只写「端口 17500」，
-    /// 所以把 Charles 里 17500 出现过的段合并成几个大块；目标 IP 再换，只要还在这几家
-    /// 运营商的地址块里就能命中。块内非 17500 的端口照样本机直连，不影响别的流量。
-    static let bulkRoutes: [String] = [
-        // 用户指定段：50-80、101-126、128-150、173-190、200-223
-        // 已避开 127(回环)、172/172.16(内网)、192.168(内网)、169.254、224+(组播/保留)
-        "50.0.0.0/7",
-        "52.0.0.0/6",
-        "56.0.0.0/6",
-        "60.0.0.0/7",
-        "62.0.0.0/7",
-        "64.0.0.0/4",
-        "80.0.0.0/8",
-        "101.0.0.0/8",
-        "102.0.0.0/7",
-        "104.0.0.0/5",
-        "112.0.0.0/5",
-        "120.0.0.0/6",
-        "124.0.0.0/7",
-        "126.0.0.0/8",
-        "128.0.0.0/4",
-        "144.0.0.0/6",
-        "148.0.0.0/7",
-        "150.0.0.0/8",
-        "173.0.0.0/8",
-        "174.0.0.0/7",
-        "176.0.0.0/6",
-        "180.0.0.0/6",
-        "184.0.0.0/7",
-        "186.0.0.0/7",
-        "188.0.0.0/7",
-        "190.0.0.0/8",
-        "200.0.0.0/6",
-        "204.0.0.0/6",
-        "208.0.0.0/5",
-        "216.0.0.0/5"
-    ]
+    /// 6.0.3 的形态：默认一个网段都不收，只收名单域名解析出来的 IP。
+    /// 要按 IP 段（比如 17500 命中过的运营商段）收进隧道，由 App 在 providerConfiguration
+    /// 里传 ipranges（逗号分隔 CIDR），这里直接用；连接代码不动。
+    static var bulkRoutes: [String] = []
 
+    /// 额外要排除出隧道的地址（段加速时用来把 DNS 留在外面，避免解析被吞）
+    static var extraExcludes: [String] = []
 
-    /// 物理网卡的接口序号（en0 / pdp_ip0）。全段接管时，扩展自己开出去的直连 socket
-    /// 必须绑在物理网卡上，否则它的目标地址也在隧道路由里，会被系统又送回本隧道形成回环。
-    static var bindIf: Int32 = -1
-
-    static func physicalInterfaceIndex() -> Int32 {
-        var ifap: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifap) == 0, let first = ifap else { return -1 }
-        defer { freeifaddrs(first) }
-        var best: Int32 = -1
-        var cur: UnsafeMutablePointer<ifaddrs>? = first
-        while let p = cur {
-            let name = String(cString: p.pointee.ifa_name)
-            let flags = Int32(bitPattern: p.pointee.ifa_flags)
-            let up = (flags & IFF_UP) != 0
-            let loopback = (flags & IFF_LOOPBACK) != 0
-            let hasV4 = p.pointee.ifa_addr?.pointee.sa_family == sa_family_t(AF_INET)
-            if up && !loopback && hasV4
-                && !name.hasPrefix("utun") && !name.hasPrefix("ipsec")
-                && !name.hasPrefix("lo") && !name.hasPrefix("gif") && !name.hasPrefix("stf") {
-                let idx = Int32(if_nametoindex(p.pointee.ifa_name))
-                if idx > 0 {
-                    if name.hasPrefix("en") || name.hasPrefix("pdp_ip") { return idx }
-                    if best < 0 { best = idx }
-                }
-            }
-            cur = p.pointee.ifa_next
-        }
-        return best
-    }
-
-    /// 把 socket 绑到物理网卡（失败就忽略，不阻塞连接）
-    static func bindPhysical(_ s: Int32) {
-        // 以前 bindIf 从来没被赋值过，绑了个 -1，等于没绑；这里按需现查一次，
-        // Wi-Fi 切蜂窝后序号会变，所以每次绑定前都重查（开销只有一次 getifaddrs）。
-        bindIf = physicalInterfaceIndex()
-        guard bindIf > 0 else { return }
-        var idx = bindIf
-        _ = setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<Int32>.size))
-    }
 
     static func mask(for prefix: Int) -> String {
         var v: UInt32 = prefix == 0 ? 0 : ~UInt32(0) << (32 - prefix)
@@ -151,18 +80,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     fileprivate var cache: [String: [String]] = [:]
     private var lastResolvedHosts = 0
     private var udpDropped = 0
-    private var udpForwarded = 0
-    private let udpFlowLock = NSLock()
-    private var udpFlows: [String: UDPFlowBox] = [:]
-    private var directHits = 0
     private var loopDropped = 0
     private var v6Dropped = 0
-    private var banned = 0
     private var recentHits: [String] = []
     /// 是否把 IPv6 关进隧道（流量下防 IPv6 绕过）；纯 IPv6 网络要关掉
     private var blockV6 = true
-    /// 引擎运行结果摘要（诊断用）
-    private var hevExitInfo = "未启动"
 
     // MARK: - 生命周期
 
@@ -177,6 +99,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if !list.isEmpty { domains = list }
             }
             if let b = cfg["blockv6"] as? String { blockV6 = (b != "0") }
+            if let ranges = cfg["ipranges"] as? String, !ranges.isEmpty {
+                let list = ranges.split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { $0.contains("/") }
+                PacketTunnelProvider.bulkRoutes = list
+            }
+            if let ex = cfg["excludes"] as? String, !ex.isEmpty {
+                let list = ex.split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { $0.contains("/") }
+                PacketTunnelProvider.extraExcludes = list
+            }
         }
 
         TunnelLog.clear()
@@ -195,7 +129,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         guard let self = self else { completionHandler(err2); return }
                         if let err2 = err2 { completionHandler(err2); return }
                         self.running = true
-                        self.startHev()
+                        self.startForwarding()
                         self.startRefreshTimer()
                         completionHandler(nil)
                     }
@@ -205,7 +139,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             self.running = true
-            self.startHev()
+            self.startForwarding()
             self.startRefreshTimer()
             completionHandler(nil)
         }
@@ -216,8 +150,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         running = false
         refreshTimer?.cancel()
         refreshTimer = nil
-        HevTunnel.quit()
-        Socks5Router.shared.stop()
         relaysLock.lock()
         let all = Array(relays.values)
         relays.removeAll()
@@ -236,14 +168,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         routeLock.unlock()
 
         if cmd == "diag" {
-            relaysLock.lock()
-            let relayCount = relays.count
-            relaysLock.unlock()
-            let fdNow = HevTunnel.findFD()
-            let dbg = UserDefaults(suiteName: TunnelLog.suite)?.string(forKey: TunnelLog.key) ?? ""
-            let head = "探测: utunFd=\(fdNow) 本地端口=\(Socks5Router.shared.port) 路由线程=\(Socks5Router.shared.running) 引擎=\(hevExitInfo)\n"
-            let mid = dbg.isEmpty ? "共享日志: 空\n" : "日志:\n\(dbg)\n"
-            let text = head + mid + "收进隧道的 IP \(count) 个 · 域名反查 \(hosts) 条 · 本次活动连接 \(relayCount) 路 · 丢弃 UDP \(udpDropped)\n最近被代理：" + (recent.isEmpty ? "暂无" : recent.joined(separator: " | "))
+            // 只报「收进隧道的 IP 有几个」，不做引擎/垫片诊断（同 6.0.3 的刷新信息）
+            let text = "收进隧道的 IP \(count) 个 · 域名反查 \(hosts) 条 · 活动连接 \(relayCountNow()) 路"
             completionHandler?(text.data(using: .utf8))
             return
         }
@@ -329,7 +255,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         routeLock.unlock()
 
         // 名单域名的解析结果同步给路由器：这些 IP 照旧走服务器（域名在这层已经变成 IP）
-        Socks5Router.shared.proxyIPs = Set(merged)
 
         guard changed, running else { return }
         // 这版名单靠 /32 路由进隧道，IP 变了必须把新路由下发给系统，否则新解析出的 IP 收不进来
@@ -383,8 +308,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let ips = routed
         routeLock.unlock()
 
-        // 回到实测可用（百度能开）的形态：只把「名单域名解析出的 IP」＋「17500 会出现的
-        // 运营商整段」收进隧道，块外流量根本不进隧道。
+        // 同 6.0.3：只把「名单域名解析出的 IP」收进隧道（默认零网段）；
+        // 配了 ipranges 才额外把这些 CIDR 收进来。块外流量根本不进隧道。
         var includes: [NEIPv4Route] = []
         for cidr in PacketTunnelProvider.bulkRoutes {
             let seg = cidr.split(separator: "/")
@@ -398,21 +323,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         v4.includedRoutes = includes
         // 服务器自己绝不进隧道，否则连服务器这一步会被自己吞掉
-        v4.excludedRoutes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
+        var excludes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
+        for cidr in PacketTunnelProvider.extraExcludes {
+            let seg = cidr.split(separator: "/")
+            if seg.count == 2, let prefix = Int(seg[1]) {
+                excludes.append(NEIPv4Route(destinationAddress: String(seg[0]),
+                                            subnetMask: PacketTunnelProvider.mask(for: prefix)))
+            }
+        }
+        v4.excludedRoutes = excludes
         settings.ipv4Settings = v4
 
-        // 把 IPv6 关进隧道并丢弃：手机一旦有 IPv6 就会优先走 IPv6（百度有 AAAA），
-        // 那样流量完全绕过本隧道，表现就是“有的手机 Charles 没数据”。
-        // 丢弃后 Happy Eyeballs 会立刻改走 IPv4，正好落进上面的路由。
-        // v6 一律不接管：以前接管后只能丢包，Wi-Fi 有 v6 的游戏会被直接掐死。
+        // v6 一律不接管（同 6.0.3）：接管后只能丢包，Wi-Fi 侧有 v6 的游戏会被直接掐死；
         // 不接管时 v6 走系统原生直连，可用性优先。
         settings.ipv6Settings = nil
         _ = blockV6
 
-        // DNS 固定成公共 IPv4 服务器，并已从隧道排除：
-        // 解析完全走系统原生，杜绝「接管后 DNS 转发出错导致整机断网」
-        // 不改系统 DNS：用路由器/系统自带的解析器（局域网地址已从隧道排除，解析走原生直连）。
-        // 以前写死 223.5.5.5 这类公共 DNS，一旦该网络不放行它们，整机就变成“能连上但什么域名都解析不出来”。
+        // 不改系统 DNS（同 6.0.3）：局域网/运营商 DNS 都不在收进来的路由里，解析走原生直连；
+        // 这也是「名单 IP 的 TCP 全交服务器、不改你的 DNS」的实际含义。
         settings.dnsSettings = nil
         settings.mtu = 1400
         return settings
@@ -428,15 +356,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    // MARK: - hev(lwIP) 引擎
+    // MARK: - 转发引擎
 
-    /// 和 6.1.7 那版一样：只用扩展自己的 TCP 栈（packetFlow + Relay）转发。
-    /// 不启 hev、不启本地垫片 —— 那条路上出现过“抢同一个 utun fd / 垫片卡死”导致整机断网，
-    /// 而 6.1.7 这版实测除 17500 以外都正常，所以这里回到它的形态。
-    private func startHev() {
-        Socks5Router.shared.stop()
-        hevExitInfo = "未启用（走 packetFlow + Relay，同 6.0.3）"
-        TunnelLog.add("转发：packetFlow + Relay（名单IP+运营商整段，段内 17500 走服务器，其余不进隧道）")
+    /// 同 6.0.3：只用扩展自己的 TCP 栈（packetFlow + Relay）转发，不启 hev、不起本地垫片。
+    private func startForwarding() {
+        TunnelLog.add("转发：packetFlow + Relay（名单 IP 的 TCP 交给服务器）")
         readLoop()
     }
 
@@ -458,167 +382,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if proto == 6 {
             handleTCP(b, ihl, end, srcIP, dstIP)
         } else if proto == 17 {
-            // 全段接管之后 DNS 也进了隧道，必须自己发出去，否则整机解析不了域名（表现就是全都打不开）
+            // 同 6.0.3：UDP 不进隧道，计数后丢弃（17500 走 TCP，不受影响）
             udpDropped += 1
-            if end >= ihl + 4 {
-                let dport = UInt16(b[ihl + 2]) << 8 | UInt16(b[ihl + 3])
-                if dport == 53 {
-                    forwardUDP(b, ihl, end, srcIP, dstIP)
-                } else if dport == 443 || dport == 80 || dport == 853 {
-                    sendICMPUnreachable(b, ihl, end, srcIP, dstIP)
-                }
-            }
         }
     }
 
-    /// UDP 直连转发：按会话复用 socket（游戏 UDP 每个包换源端口会被服务器当成新连接，必须复用）
-    private func forwardUDP(_ b: [UInt8], _ ihl: Int, _ end: Int,
-                            _ srcIP: [UInt8], _ dstIP: [UInt8]) {
-        guard end >= ihl + 8 else { return }
-        let srcPort = UInt16(b[ihl]) << 8 | UInt16(b[ihl + 1])
-        let dstPort = UInt16(b[ihl + 2]) << 8 | UInt16(b[ihl + 3])
-        let payload = Array(b[(ihl + 8)..<end])
-
-        // DNS 是一问一答，直接用临时 socket，不占会话表
-        if dstPort == 53 {
-            forwardUDPSingle(payload, srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort)
-            return
-        }
-
-        let key = "\(ipStr(srcIP)):\(srcPort)>\(ipStr(dstIP)):\(dstPort)"
-        udpFlowLock.lock()
-        if let box = udpFlows[key] {
-            box.last = Date()
-            let fd = box.fd
-            udpFlowLock.unlock()
-            if !payload.isEmpty {
-                let sent = payload.withUnsafeBytes { send(fd, $0.baseAddress, payload.count, 0) }
-                if sent < 0 {
-                    // socket 已经关掉了：清掉这条，下一个包重新建
-                    udpFlowLock.lock()
-                    if udpFlows[key]?.fd == fd { udpFlows.removeValue(forKey: key) }
-                    udpFlowLock.unlock()
-                    close(fd)
-                } else {
-                    udpForwarded += 1
-                }
-            }
-            return
-        }
-        if udpFlows.count >= 512 {
-            udpFlowLock.unlock()
-            udpDropped += 1
-            return
-        }
-        udpFlowLock.unlock()
-
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = dstPort.bigEndian
-        guard inet_pton(AF_INET, ipStr(dstIP), &addr.sin_addr) == 1 else { return }
-
-        let s = socket(AF_INET, SOCK_DGRAM, 0)
-        if s < 0 { return }
-        // UDP 出口同样要绑物理网卡，理由同上（UDP 也会被路由送回隧道）
-        PacketTunnelProvider.bindPhysical(s)
-        var tv = timeval(tv_sec: 30, tv_usec: 0)
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if rc != 0 { close(s); udpDropped += 1; return }
-
-        let box = UDPFlowBox(fd: s)
-        udpFlowLock.lock()
-        udpFlows[key] = box
-        udpFlowLock.unlock()
-        if !payload.isEmpty {
-            _ = payload.withUnsafeBytes { send(s, $0.baseAddress, payload.count, 0) }
-        }
-        udpForwarded += 1
-
-        let cIP = srcIP, cPort = srcPort, sIP = dstIP, sPort = dstPort
-        DispatchQueue.global().async { [weak self] in
-            var buf = [UInt8](repeating: 0, count: 2048)
-            while true {
-                let n = recv(s, &buf, buf.count, 0)
-                if n <= 0 { break }
-                box.last = Date()
-                if n > 1400 { continue }
-                let reply = Array(buf[0..<n])
-                if let p = PacketBuilder.udp(srcIP: sIP, srcPort: sPort,
-                                            dstIP: cIP, dstPort: cPort, payload: reply) {
-                    self?.writePacket(p)
-                }
-            }
-            close(s)
-            guard let self = self else { return }
-            self.udpFlowLock.lock()
-            if self.udpFlows[key]?.fd == s { self.udpFlows.removeValue(forKey: key) }
-            self.udpFlowLock.unlock()
-        }
-    }
-
-    /// DNS 这类一问一答：临时 socket 发一次、收一次就关
-    private func forwardUDPSingle(_ payload: [UInt8], srcIP: [UInt8], srcPort: UInt16,
-                                  dstIP: [UInt8], dstPort: UInt16) {
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = dstPort.bigEndian
-        guard inet_pton(AF_INET, ipStr(dstIP), &addr.sin_addr) == 1 else { return }
-        let s = socket(AF_INET, SOCK_DGRAM, 0)
-        if s < 0 { return }
-        // UDP 出口同样要绑物理网卡，理由同上（UDP 也会被路由送回隧道）
-        PacketTunnelProvider.bindPhysical(s)
-        var tv = timeval(tv_sec: 4, tv_usec: 0)
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if rc != 0 { close(s); udpDropped += 1; return }
-        if !payload.isEmpty {
-            _ = payload.withUnsafeBytes { send(s, $0.baseAddress, payload.count, 0) }
-        }
-        DispatchQueue.global().async { [weak self] in
-            var buf = [UInt8](repeating: 0, count: 2048)
-            let n = recv(s, &buf, buf.count, 0)
-            close(s)
-            guard n > 0, n <= 1400 else { return }
-            let reply = Array(buf[0..<n])
-            if let p = PacketBuilder.udp(srcIP: dstIP, srcPort: dstPort,
-                                        dstIP: srcIP, dstPort: srcPort, payload: reply) {
-                self?.writePacket(p)
-            }
-        }
-    }
-
-    /// 给 UDP 回 ICMP 端口不可达（IPv4）
-    private func sendICMPUnreachable(_ b: [UInt8], _ ihl: Int, _ end: Int, _ srcIP: [UInt8], _ dstIP: [UInt8]) {
-        var icmp: [UInt8] = [3, 3, 0, 0, 0, 0, 0, 0]   // type 3 (unreachable), code 3 (port)
-        icmp += Array(b[0..<min(end, ihl + 8)])         // 原 IP 头 + 8 字节负载
-        let cs = PacketTunnelProvider.checksum(icmp)
-        icmp[2] = UInt8(cs >> 8)
-        icmp[3] = UInt8(cs & 0xFF)
-
-        var pkt = [UInt8](repeating: 0, count: 20)
-        pkt[0] = 0x45
-        let total = 20 + icmp.count
-        pkt[2] = UInt8(total >> 8)
-        pkt[3] = UInt8(total & 0xFF)
-        pkt[8] = 64
-        pkt[9] = 1
-        pkt[12] = dstIP[0]; pkt[13] = dstIP[1]; pkt[14] = dstIP[2]; pkt[15] = dstIP[3]
-        pkt[16] = srcIP[0]; pkt[17] = srcIP[1]; pkt[18] = srcIP[2]; pkt[19] = srcIP[3]
-        let hcs = PacketTunnelProvider.checksum(pkt)
-        pkt[10] = UInt8(hcs >> 8)
-        pkt[11] = UInt8(hcs & 0xFF)
-
-        writePacket(Data(pkt + icmp))
-    }
 
     static func checksum(_ bytes: [UInt8]) -> UInt16 {
         var sum: UInt32 = 0
@@ -678,7 +446,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             let hit = domainFor(ipStr(dstIP))
-            let byPort = PacketTunnelProvider.proxyPorts.contains(dstPort)
             let r = Relay(provider: self, key: key,
                           clientIP: srcIP, clientPort: srcPort,
                           serverIP: dstIP, serverPort: dstPort,
@@ -686,14 +453,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                           targetDomain: hit)
             relays[key] = r
             relaysLock.unlock()
-            let toProxy = (hit != nil) || byPort
-            if toProxy { noteHit(hit ?? ipStr(dstIP), dstPort) } else { directHits += 1 }
+            noteHit(hit ?? ipStr(dstIP), dstPort)
             DispatchQueue.global().async { [weak self] in
                 guard let self = self else { return }
-                let ok = toProxy
-                    ? r.connectSocks(host: self.socksHost, port: self.socksPort,
-                                     user: self.socksUser, pass: self.socksPass)
-                    : r.connectDirect()
+                let ok = r.connectSocks(host: self.socksHost, port: self.socksPort,
+                                        user: self.socksUser, pass: self.socksPass)
                 if ok {
                     r.sendSYNACK()
                     r.startReadLoop()
@@ -734,6 +498,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if flags & 0x01 != 0 { r.onClientFIN() }
     }
 
+    func relayCountNow() -> Int {
+        relaysLock.lock()
+        defer { relaysLock.unlock() }
+        return relays.count
+    }
+
     func remove(_ r: Relay) {
         relaysLock.lock()
         if relays[r.key] === r { relays.removeValue(forKey: r.key) }
@@ -749,9 +519,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - SOCKS5 / socket 工具
 
     static func tcpConnect(fd: Int32, host: String, port: UInt16) -> Bool {
-        // 出网 socket 必须钉在物理网卡上：目标地址落在本隧道的 includedRoutes 里，
-        // 不绑的话包会被系统按路由送回隧道，形成「自己连自己」的回环，整条隧道会被拖死。
-        PacketTunnelProvider.bindPhysical(fd)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
@@ -797,9 +564,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                              dstIP: [UInt8], dstPort: UInt16,
                              user: String, pass: String,
                              domain: String? = nil) -> Bool {
-        // 出网 socket 必须钉在物理网卡上：目标地址落在本隧道的 includedRoutes 里，
-        // 不绑的话包会被系统按路由送回隧道，形成「自己连自己」的回环，整条隧道会被拖死。
-        PacketTunnelProvider.bindPhysical(fd)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
@@ -991,33 +755,6 @@ final class Relay {
 
     // MARK: 连接
 
-    /// 名单外的连接：直接连目标 IP:端口，不做任何改写（相当于原来的系统直连）
-    func connectDirect() -> Bool {
-        let host = "\(serverIP[0]).\(serverIP[1]).\(serverIP[2]).\(serverIP[3])"
-        for attempt in 0..<2 {
-            let s = socket(AF_INET, SOCK_STREAM, 0)
-            if s < 0 { return false }
-            var noSigPipe: Int32 = 1
-            setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            var nodelay: Int32 = 1
-            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, socklen_t(MemoryLayout<Int32>.size))
-            var tv = timeval(tv_sec: 6, tv_usec: 0)
-            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            // 全量接管下必须绑物理网卡，否则直连包被自己的路由送回隧道 → 回环
-            if PacketTunnelProvider.tcpConnect(fd: s, host: host, port: serverPort) {
-                lock.lock()
-                fd = s
-                let dead = closed
-                lock.unlock()
-                if dead { close(s); return false }
-                return true
-            }
-            close(s)
-            if attempt == 0 { usleep(200_000) }
-        }
-        return false
-    }
 
     func connectSocks(host: String, port: UInt16, user: String, pass: String) -> Bool {
         // 服务器偶尔抽风，失败一次立刻换新 socket 再试一次，减少“连不上就废”的概率
@@ -1350,18 +1087,6 @@ enum PacketBuilder {
         return ipPacket(srcIP: srcIP, dstIP: dstIP, proto: 0x06, payload: tcp)
     }
 
-    static func udp(srcIP: [UInt8], srcPort: UInt16, dstIP: [UInt8], dstPort: UInt16,
-                    payload: [UInt8]) -> Data? {
-        var udp: [UInt8] = []
-        udp += [UInt8(srcPort >> 8), UInt8(srcPort & 0xFF), UInt8(dstPort >> 8), UInt8(dstPort & 0xFF)]
-        let len = 8 + payload.count
-        udp += [UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF), 0x00, 0x00]
-        udp += payload
-        // IPv4 下 UDP 校验和填 0 表示不校验，兼容性最好，杜绝自算错被客户端丢包
-        udp[6] = 0x00
-        udp[7] = 0x00
-        return ipPacket(srcIP: srcIP, dstIP: dstIP, proto: 0x11, payload: udp)
-    }
 
     private static func ipPacket(srcIP: [UInt8], dstIP: [UInt8], proto: UInt8, payload: [UInt8]) -> Data {
         var ip: [UInt8] = [0x45, 0x00]
@@ -1393,13 +1118,5 @@ enum PacketBuilder {
 }
 
 /// 一条 UDP 会话（客户端五元组 → 目标），复用同一个 socket
-final class UDPFlowBox {
-    let fd: Int32
-    var last: Date
-    init(fd: Int32) {
-        self.fd = fd
-        self.last = Date()
-    }
-}
 
 
