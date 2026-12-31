@@ -15,7 +15,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// 分流名单（来自大厅配置里的 DOMAIN,...,PROXY 部分）；支持 *.xxx.com 通配
     static let defaultDomains = [
-                "www.sogou.com",
+                "www.ifeng.com",
         "nj.cschannel.anticheatexpert.com",
         "down.anticheatexpert.com"
     ]

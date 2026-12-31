@@ -2,7 +2,7 @@
 import Darwin
 
 /// 在 App 侧直接跟服务器做一次 SOCKS5 握手，用来验证「账号密码对不对、服务器通不通」。
-/// 和隧道里跑的是同一套协议，只是目标固定成 www.sogou.com:443。
+/// 和隧道里跑的是同一套协议，只是目标固定成 www.ifeng.com:443。
 enum SocksProbe {
 
     struct Result {
@@ -77,7 +77,7 @@ enum SocksProbe {
             return Result(ok: false, detail: "服务器要求未知认证（0x\(String(rep[1], radix: 16))）")
         }
 
-        let domain = Array("www.sogou.com".utf8)
+        let domain = Array("www.ifeng.com".utf8)
         var req: [UInt8] = [0x05, 0x01, 0x00, 0x03, UInt8(domain.count)] + domain + [0x01, 0xBB]
         req[0] = 0x05
         if !writeAll(fd, req) { return Result(ok: false, detail: "请求发送失败") }
