@@ -369,36 +369,38 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func buildSettings() -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: socksHost)
 
-        let v4 = NEIPv4Settings(addresses: ["10.8.0.1"], subnetMasks: ["255.255.255.0"])
-        routeLock.lock()
-        let ips = routed
-        routeLock.unlock()
+        let v4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.0.0"])
 
-        // 只把名单域名解析出来的 IP 拉进隧道（每条 /32）。
-        // 其它一切流量根本不进隧道，原路走系统自己的路由，和没开 VPN 一样。
-        // 隧道里不再有任何自写转发代码：直接由 hev（开源内核）连远端 socks5。
-        var includes: [NEIPv4Route] = []
-        for ip in ips where ip.contains(".") && ip != socksHost {
-            if !includes.contains(where: { $0.destinationAddress == ip }) {
-                includes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
+        // 按开源内核（hev / Tun2SocksKit）示例的标准写法：默认路由全量接管，
+        // 隧道里不做任何自写分流，所有 TCP/UDP 由内核用 SOCKS5 交到远端服务器。
+        // 唯一必须排除的是「服务器自身地址」和「DNS 服务器」，否则内核连服务器这一步会绕回自己。
+        v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "0.0.0.0")]
+
+        var excluded = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
+        for dns in PacketTunnelProvider.dnsServers {
+            excluded.append(NEIPv4Route(destinationAddress: dns, subnetMask: "255.255.255.255"))
+        }
+        for cidr in ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+                     "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
+                     "192.168.0.0/16", "198.51.100.0/24", "203.0.113.0/24",
+                     "224.0.0.0/4", "255.255.255.255/32"] {
+            let seg = cidr.split(separator: "/")
+            if seg.count == 2, let prefix = Int(seg[1]) {
+                excluded.append(NEIPv4Route(destinationAddress: String(seg[0]),
+                                            subnetMask: PacketTunnelProvider.mask(for: prefix)))
             }
         }
-        if includes.isEmpty {
-            includes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "0.0.0.0")]
-            TunnelLog.add("名单 IP 为空，退化成全量接管")
-        }
-        v4.includedRoutes = includes
-        v4.excludedRoutes = []
+        v4.excludedRoutes = excluded
         settings.ipv4Settings = v4
 
-        // IPv6 一律不接管：v6 走系统原生直连。
+        // IPv6 不接管：v6 走系统原生直连，不掐死有 v6 的网络。
         settings.ipv6Settings = nil
         _ = blockV6
 
-        // DNS 不动：继续用 Wi-Fi 自己的 DNS，避免接管 DNS 后整机解析出错。
-        settings.dnsSettings = nil
+        // DNS 固定成公共 IPv4 服务器，且已从隧道排除 → 解析走系统原生。
+        settings.dnsSettings = NEDNSSettings(servers: PacketTunnelProvider.dnsServers)
         settings.mtu = 1400
-        TunnelLog.add("下发路由 \(includes.count) 条（只接管名单 IP，隧道内直达 socks5）")
+        TunnelLog.add("下发路由：默认路由全量接管，排除 \(excluded.count) 条（服务器/DNS/内网）")
         return settings
     }
 
@@ -434,7 +436,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         socks5:
           port: \(socksPort)
           address: \(socksHost)
-          udp: 'off'
+          udp: 'udp'
         \(authBlock)
         misc:
           task-stack-size: 24576
