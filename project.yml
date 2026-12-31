@@ -43,7 +43,7 @@ targets:
           - "Info.plist"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.hetaoA.vpn.tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: com.hetaoA.vpn.pt
         PRODUCT_NAME: ShanChaHuaTunnel
         INFOPLIST_FILE: Tunnel/Info.plist
         CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel.entitlements
