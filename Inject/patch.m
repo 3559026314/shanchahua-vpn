@@ -11,6 +11,8 @@
 #import <ifaddrs.h>
 #import <arpa/inet.h>
 #import <string.h>
+#import <dlfcn.h>
+#import <stdlib.h>
 
 static const char *kCIDR[] = {
     "50.0.0.0/7",  "52.0.0.0/6",  "56.0.0.0/6",  "60.0.0.0/7",  "62.0.0.0/7",
