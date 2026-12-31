@@ -19,51 +19,10 @@ final class VPNManager: ObservableObject {
     static let defaultHost = "47.96.182.95"
     static let defaultPort = 1080
 
-    /// 规则：精简＝ifeng + 反作弊心跳；完整＝再加 down 下载域（同 6.0.3 的两个档）
-    static let domainsLite = ["www.ifeng.com",
-                              "nj.cschannel.anticheatexpert.com"]
-    static let domainsFull = ["www.ifeng.com",
-                              "nj.cschannel.anticheatexpert.com",
-                              "down.anticheatexpert.com"]
-
-    /// 可选：把这几段运营商地址也收进隧道（17500 命中过的段），默认关闭
-    static let portSegments = ["50.0.0.0/8", "51.0.0.0/8", "52.0.0.0/8", "53.0.0.0/8",
-                               "54.0.0.0/8", "55.0.0.0/8", "56.0.0.0/8", "57.0.0.0/8",
-                               "58.0.0.0/8", "59.0.0.0/8", "60.0.0.0/8", "61.0.0.0/8",
-                               "62.0.0.0/8", "63.0.0.0/8", "64.0.0.0/8", "65.0.0.0/8",
-                               "66.0.0.0/8", "67.0.0.0/8", "68.0.0.0/8", "69.0.0.0/8",
-                               "70.0.0.0/8", "71.0.0.0/8", "72.0.0.0/8", "73.0.0.0/8",
-                               "74.0.0.0/8", "75.0.0.0/8", "76.0.0.0/8", "77.0.0.0/8",
-                               "78.0.0.0/8", "79.0.0.0/8", "80.0.0.0/8",
-                               "101.0.0.0/8", "102.0.0.0/8", "103.0.0.0/8", "104.0.0.0/8",
-                               "105.0.0.0/8", "106.0.0.0/8", "107.0.0.0/8", "108.0.0.0/8",
-                               "109.0.0.0/8", "110.0.0.0/8", "111.0.0.0/8", "112.0.0.0/8",
-                               "113.0.0.0/8", "114.0.0.0/8", "115.0.0.0/8", "116.0.0.0/8",
-                               "117.0.0.0/8", "118.0.0.0/8", "119.0.0.0/8", "120.0.0.0/8",
-                               "121.0.0.0/8", "122.0.0.0/8", "123.0.0.0/8", "124.0.0.0/8",
-                               "125.0.0.0/8", "126.0.0.0/8",
-                               "128.0.0.0/8", "129.0.0.0/8", "130.0.0.0/8", "131.0.0.0/8",
-                               "132.0.0.0/8", "133.0.0.0/8", "134.0.0.0/8", "135.0.0.0/8",
-                               "136.0.0.0/8", "137.0.0.0/8", "138.0.0.0/8", "139.0.0.0/8",
-                               "140.0.0.0/8", "141.0.0.0/8", "142.0.0.0/8", "143.0.0.0/8",
-                               "144.0.0.0/8", "145.0.0.0/8", "146.0.0.0/8", "147.0.0.0/8",
-                               "148.0.0.0/8", "149.0.0.0/8", "150.0.0.0/8",
-                               "173.0.0.0/8", "174.0.0.0/8", "175.0.0.0/8", "176.0.0.0/8",
-                               "177.0.0.0/8", "178.0.0.0/8", "179.0.0.0/8", "180.0.0.0/8",
-                               "181.0.0.0/8", "182.0.0.0/8", "183.0.0.0/8", "184.0.0.0/8",
-                               "185.0.0.0/8", "186.0.0.0/8", "187.0.0.0/8", "188.0.0.0/8",
-                               "189.0.0.0/8", "190.0.0.0/8",
-                               "200.0.0.0/8", "201.0.0.0/8", "202.0.0.0/8", "203.0.0.0/8",
-                               "204.0.0.0/8", "205.0.0.0/8", "206.0.0.0/8", "207.0.0.0/8",
-                               "208.0.0.0/8", "209.0.0.0/8", "210.0.0.0/8", "211.0.0.0/8",
-                               "212.0.0.0/8", "213.0.0.0/8", "214.0.0.0/8", "215.0.0.0/8",
-                               "216.0.0.0/8", "217.0.0.0/8", "218.0.0.0/8", "219.0.0.0/8",
-                               "220.0.0.0/8", "221.0.0.0/8", "222.0.0.0/8", "223.0.0.0/8"]
-
-    /// 段加速开启时，把常用 DNS 从隧道里排掉，避免「全收进来后 DNS 也被吞掉 → 整机解析不了」
-    static let dnsExcludes = ["223.5.5.5/32", "223.6.6.6/32", "119.29.29.29/32",
-                              "114.114.114.114/32", "180.76.76.76/32",
-                              "8.8.8.8/32", "1.1.1.1/32"]
+    /// 规则：固定一套 —— ifeng + 反作弊心跳 + down 下载域（对应大厅配置里 PROXY 那几条）
+    static let rules = ["www.ifeng.com",
+                        "nj.cschannel.anticheatexpert.com",
+                        "down.anticheatexpert.com"]
 
     @Published var status: NEVPNStatus = .invalid
     @Published var busy = false
@@ -71,22 +30,12 @@ final class VPNManager: ObservableObject {
     @Published var probeOK: Bool? = nil
     @Published var probeMsg: String? = nil
     @Published var probing = false
-    /// 完整规则（含 down 下载域）
-    @Published var fullRules: Bool {
-        didSet { defaults.set(fullRules, forKey: Keys.fullRules) }
-    }
-    /// 段加速（把运营商整段收进隧道）
-    @Published var portSegmentsOn: Bool {
-        didSet { defaults.set(portSegmentsOn, forKey: Keys.segments) }
-    }
 
     private enum Keys {
         static let host = "socks_host"
         static let port = "socks_port"
         static let user = "socks_user"
         static let pass = "socks_pass"
-        static let fullRules = "full_rules"
-        static let segments = "port_segments"
         static let lastStatus = "last_status"
     }
 
@@ -96,8 +45,6 @@ final class VPNManager: ObservableObject {
     private var pollTimer: Timer?
 
     private init() {
-        fullRules = defaults.bool(forKey: Keys.fullRules)
-        portSegmentsOn = defaults.bool(forKey: Keys.segments)
         // 冷启动先把上次的状态摆出来，界面不会先闪一下“未连接”
         status = NEVPNStatus(rawValue: defaults.integer(forKey: Keys.lastStatus)) ?? .invalid
         NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange,
@@ -120,15 +67,19 @@ final class VPNManager: ObservableObject {
     var user: String { defaults.string(forKey: Keys.user) ?? "" }
     var pass: String { defaults.string(forKey: Keys.pass) ?? "" }
 
-    func saveEndpoint(host: String, port: Int, user: String, pass: String, segments: Bool) {
+    func saveEndpoint(host: String, user: String, pass: String) {
         defaults.set(host.trimmingCharacters(in: .whitespaces), forKey: Keys.host)
-        defaults.set(port, forKey: Keys.port)
         defaults.set(user.trimmingCharacters(in: .whitespaces), forKey: Keys.user)
         defaults.set(pass, forKey: Keys.pass)
-        portSegmentsOn = segments
     }
 
-    var domains: [String] { fullRules ? VPNManager.domainsFull : VPNManager.domainsLite }
+    /// 主页只改账号密码时用这个，不碰地址
+    func saveCredentials(user: String, pass: String) {
+        defaults.set(user.trimmingCharacters(in: .whitespaces), forKey: Keys.user)
+        defaults.set(pass, forKey: Keys.pass)
+    }
+
+    var domains: [String] { VPNManager.rules }
 
     // MARK: - 状态
 
@@ -226,10 +177,6 @@ final class VPNManager: ObservableObject {
             "pass": pass,
             "domains": domains.joined(separator: ",")
         ]
-        if portSegmentsOn {
-            cfg["ipranges"] = VPNManager.portSegments.joined(separator: ",")
-            cfg["excludes"] = VPNManager.dnsExcludes.joined(separator: ",")
-        }
         if !user.isEmpty { cfg["username"] = user }
         proto.providerConfiguration = cfg
         proto.username = user
