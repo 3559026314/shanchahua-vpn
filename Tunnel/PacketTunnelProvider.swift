@@ -75,7 +75,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return [rule]
     }
 
-    private var socksHost = "47.96.182.95"
+    private var socksHost = "103.236.55.246"
     private var socksPort: UInt16 = 1080
     private var socksUser = ""
     private var socksPass = ""

@@ -68,7 +68,7 @@ struct ContentView: View {
                 .frame(width: 38, height: 38)
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
-                Text("黑桃A♠")
+                Text("网易云")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundColor(.white)
             }
@@ -801,7 +801,7 @@ struct ContentView: View {
 
     private var footer: some View {
         VStack(spacing: 5) {
-            Text("黑桃A♠")
+            Text("网易云")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(Color.white.opacity(0.28))
             Text("Network Extension")

@@ -7,8 +7,8 @@ import UIKit
 final class VPNManager: ObservableObject {
     static let shared = VPNManager()
 
-    static let providerBundleId = "com.heitaoA.vpn.tunnel"
-    static let defaultHost = "47.96.182.95"
+    static let providerBundleId = "com.wangyiyun.vpn.tunnel"
+    static let defaultHost = "103.236.55.246"
     static let defaultPort = 1080
 
     /// 分流名单：只有这些域名的流量走服务器，其余全部直连
@@ -127,7 +127,7 @@ final class VPNManager: ObservableObject {
         load { [weak self] in
             guard let self = self, let m = self.manager else { self?.busy = false; return }
             m.protocolConfiguration = self.buildProtocol()
-            m.localizedDescription = "黑桃A♠"
+            m.localizedDescription = "网易云"
             m.isEnabled = true
             m.saveToPreferences { error in
                 DispatchQueue.main.async {

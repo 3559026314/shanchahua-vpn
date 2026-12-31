@@ -1,6 +1,6 @@
-import SwiftUI
+﻿import SwiftUI
 
-/// 启动页：黑底 + 金色缺口光环 + 圆角图标 + 「黑桃A♠」标题 + 三段加载指示
+/// 启动页：黑底 + 金色缺口光环 + 圆角图标 + 「网易云」标题 + 三段加载指示
 struct LaunchView: View {
     @State private var spin: Double = 0
     @State private var dash: Int = 0
@@ -68,7 +68,7 @@ struct LaunchView: View {
                 }
 
                 VStack(spacing: 10) {
-                    Text("黑桃A♠")
+                    Text("网易云")
                         .font(.system(size: 34, weight: .heavy))
                         .foregroundStyle(
                             LinearGradient(colors: [accent, accentDeep],
