@@ -292,7 +292,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             defer { cur = p.pointee.ifa_next }
             guard let sa = p.pointee.ifa_addr else { continue }
             if sa.pointee.sa_family != UInt8(AF_INET) { continue }
-            if Int32(p.pointee.ifa_flags) & IFF_UP == 0 { continue }
+            if (p.pointee.ifa_flags & UInt32(IFF_UP)) == 0 { continue }
             let name = String(cString: p.pointee.ifa_name)
             if name.hasPrefix("lo") || name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("tap") { continue }
 
@@ -756,6 +756,11 @@ final class Relay {
     // MARK: 连接
 
 
+    private func ipString(_ ip: [UInt8]) -> String {
+        guard ip.count == 4 else { return "?" }
+        return "\(ip[0]).\(ip[1]).\(ip[2]).\(ip[3])"
+    }
+
     func connectSocks(host: String, port: UInt16, user: String, pass: String) -> Bool {
         // 第一次用域名做 CONNECT（服务器端按域名自己解析，最稳）；失败再退回目标 IP 试一次
         // （少数服务端只接受 ATYP=IP）。两次都失败就交给直连兜底。
@@ -782,7 +787,7 @@ final class Relay {
                 let dead = closed
                 lock.unlock()
                 if dead { close(s); return false }
-                TunnelLog.add("relay \(targetDomain ?? ipStr(serverIP)) -> \(host) via socks(\(useDomain == nil ? "ip" : "domain"))")
+                TunnelLog.add("relay \(targetDomain ?? ipString(serverIP)) -> \(host) via socks(\(useDomain == nil ? "ip" : "domain"))")
                 return true
             }
             close(s)
@@ -806,11 +811,11 @@ final class Relay {
         var nodelay: Int32 = 1
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, socklen_t(MemoryLayout<Int32>.size))
 
-        let ipText = ipStr(serverIP)
+        let dstText = ipString(serverIP)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = serverPort.bigEndian
-        guard inet_pton(AF_INET, ipText, &addr.sin_addr) == 1 else { close(s); return false }
+        guard inet_pton(AF_INET, dstText, &addr.sin_addr) == 1 else { close(s); return false }
 
         let origFlags = fcntl(s, F_GETFL, 0)
         _ = fcntl(s, F_SETFL, origFlags | O_NONBLOCK)
@@ -847,7 +852,7 @@ final class Relay {
         let dead = closed
         lock.unlock()
         if dead { close(s); return false }
-        TunnelLog.add("relay \(targetDomain ?? ipStr(serverIP)) -> \(ipText):\(serverPort) via direct(if \(index))")
+        TunnelLog.add("relay \(targetDomain ?? ipString(serverIP)) -> \(dstText):\(serverPort) via direct(if \(index))")
         return true
     }
 
