@@ -10,6 +10,9 @@ import Darwin
 /// 5. SYN-ACK 带 MSS，SYN 丢包会重发 SYN-ACK，SOCKS 连接开 TCP_NODELAY。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
 
+    /// 缓存物理网卡序号（Wi-Fi / 蜂窝），换网时清 0 重查
+    static var cachedIfIndex: UInt32 = 0
+
     /// 分流名单（来自大厅配置里的 DOMAIN,...,PROXY 部分）；支持 *.xxx.com 通配
     static let defaultDomains = [
                 "www.ifeng.com",
@@ -599,14 +602,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                           targetDomain: hit)
             relays[key] = r
             relaysLock.unlock()
-            let toProxy = (hit != nil) || byPort || byRange
+            // 段内的流量只有目的端口 17500 才进服务器，同段别的端口照旧走原生（直连）
+            let toProxy = (hit != nil) || byPort || (byRange && dstPort == 17500)
             if toProxy { noteHit(hit ?? ipStr(dstIP), dstPort) } else { directHits += 1 }
             DispatchQueue.global().async { [weak self] in
                 guard let self = self else { return }
                 let ok = toProxy
                     ? r.connectSocks(host: self.socksHost, port: self.socksPort,
                                      user: self.socksUser, pass: self.socksPass)
-                    : r.connectDirect()
+                    : r.connectDirect(bindIface: byRange)
                 if ok {
                     r.sendSYNACK()
                     r.startReadLoop()
@@ -898,8 +902,38 @@ final class Relay {
 
     // MARK: 连接
 
+    /// 当前物理出口网卡（Wi-Fi / 蜂窝）的接口序号。
+    /// 目标地址落在 includedRoutes 内的直连如果直接发，会被本隧道再抓回去形成回环，
+    /// 所以这类直连必须先绑到物理网卡上，让它从原生出口出去。
+    static func physicalInterfaceIndex() -> UInt32 {
+        if cachedIfIndex != 0 { return cachedIfIndex }
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return 0 }
+        defer { freeifaddrs(addrs) }
+        var fallback: UInt32 = 0
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = p {
+            defer { p = cur.pointee.ifa_next }
+            let flags = cur.pointee.ifa_flags
+            guard flags & UInt32(IFF_UP) != 0, flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
+            guard let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: cur.pointee.ifa_name)
+            guard name.hasPrefix("en") || name.hasPrefix("pdp_ip") else { continue }
+            let idx = if_nametoindex(cur.pointee.ifa_name)
+            if idx == 0 { continue }
+            if name.hasPrefix("en") {
+                cachedIfIndex = idx
+                return idx
+            }
+            if fallback == 0 { fallback = idx }
+        }
+        cachedIfIndex = fallback
+        return fallback
+    }
+
     /// 名单外的连接：直接连目标 IP:端口，不做任何改写（相当于原来的系统直连）
-    func connectDirect() -> Bool {
+    /// bindIface = true 时（目标落在收进隧道的段里）先绑物理网卡，避免自己抓自己
+    func connectDirect(bindIface: Bool = false) -> Bool {
         let host = "\(serverIP[0]).\(serverIP[1]).\(serverIP[2]).\(serverIP[3])"
         for attempt in 0..<2 {
             let s = socket(AF_INET, SOCK_STREAM, 0)
@@ -911,6 +945,13 @@ final class Relay {
             var tv = timeval(tv_sec: 6, tv_usec: 0)
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            if bindIface {
+                var idx = PacketTunnelProvider.physicalInterfaceIndex()
+                if idx != 0 {
+                    // 25 = IP_BOUND_IF，把 socket 钉在物理网卡上
+                    setsockopt(s, IPPROTO_IP, 25, &idx, socklen_t(MemoryLayout<UInt32>.size))
+                }
+            }
             if PacketTunnelProvider.tcpConnect(fd: s, host: host, port: serverPort) {
                 lock.lock()
                 fd = s
@@ -920,6 +961,8 @@ final class Relay {
                 return true
             }
             close(s)
+            // 网卡换了（Wi-Fi 切蜂窝）序号会失效，清掉缓存下次重新查
+            if bindIface { PacketTunnelProvider.cachedIfIndex = 0 }
             if attempt == 0 { usleep(200_000) }
         }
         return false
