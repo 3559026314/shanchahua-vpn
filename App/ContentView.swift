@@ -460,7 +460,7 @@ private struct SettingsSheet: View {
                     }
 
                     field("服务器地址", $host, placeholder: VPNManager.defaultHost, keyboard: .URL)
-                    field("端口", $port, placeholder: "\(VPNManager.defaultPort)", keyboard: .number)
+                    field("端口", $port, placeholder: "\(VPNManager.defaultPort)", keyboard: .numberPad)
                     field("账号", $user, placeholder: "账号", keyboard: .default)
                     secureField("密码", $pass)
 
