@@ -2,73 +2,199 @@ import Foundation
 import NetworkExtension
 import UIKit
 
-/// 全局 TUN 模式：用 NETunnelProviderManager 拉起 PacketTunnel 扩展，
-/// 账号密码通过 providerConfiguration 传给扩展。
+/// 纯 VPN（同 6.0.3 的形态）：
+///   · 名单里的域名解析出的 IP 才收进隧道，其它流量一点都不碰；
+///   · 隧道内每条 TCP 原样交给服务器（SOCKS5），不改系统 DNS。
+/// App 这一层只做三件事：把配置交给扩展、盯着连接状态、把状态同步给界面。
 final class VPNManager: ObservableObject {
     static let shared = VPNManager()
 
-    static let providerBundleId = "com.shanchahua.vpn.tunnel"
-    static let defaultHost = "103.236.55.246"
+    /// 扩展的 bundle id 直接由主 App 推出来，避免两边写死写岔（以前就岔过）
+    static var providerBundleId: String {
+        return (Bundle.main.bundleIdentifier ?? "com.hetaoA.vpn") + ".tunnel"
+    }
+
+    /// 默认线路（可在设置里改）
+    static let defaultHost = "47.96.182.95"
     static let defaultPort = 1080
 
-    /// 分流名单：只有这些域名的流量走服务器，其余全部直连
-    static let defaultDomains = [
-        "www.ifeng.com",
-        "nj.cschannel.anticheatexpert.com",
-        "down.anticheatexpert.com"
-    ]
+    /// 规则：精简＝ifeng + 反作弊心跳；完整＝再加 down 下载域（同 6.0.3 的两个档）
+    static let domainsLite = ["www.ifeng.com",
+                              "nj.cschannel.anticheatexpert.com"]
+    static let domainsFull = ["www.ifeng.com",
+                              "nj.cschannel.anticheatexpert.com",
+                              "down.anticheatexpert.com"]
 
-    @Published var status: NEVPNStatus = .disconnected
-    @Published var lastError: String?
+    /// 可选：把这几段运营商地址也收进隧道（17500 命中过的段），默认关闭
+    static let portSegments = ["50.0.0.0/8", "51.0.0.0/8", "52.0.0.0/8", "53.0.0.0/8",
+                               "54.0.0.0/8", "55.0.0.0/8", "56.0.0.0/8", "57.0.0.0/8",
+                               "58.0.0.0/8", "59.0.0.0/8", "60.0.0.0/8", "61.0.0.0/8",
+                               "62.0.0.0/8", "63.0.0.0/8", "64.0.0.0/8", "65.0.0.0/8",
+                               "66.0.0.0/8", "67.0.0.0/8", "68.0.0.0/8", "69.0.0.0/8",
+                               "70.0.0.0/8", "71.0.0.0/8", "72.0.0.0/8", "73.0.0.0/8",
+                               "74.0.0.0/8", "75.0.0.0/8", "76.0.0.0/8", "77.0.0.0/8",
+                               "78.0.0.0/8", "79.0.0.0/8", "80.0.0.0/8",
+                               "101.0.0.0/8", "102.0.0.0/8", "103.0.0.0/8", "104.0.0.0/8",
+                               "105.0.0.0/8", "106.0.0.0/8", "107.0.0.0/8", "108.0.0.0/8",
+                               "109.0.0.0/8", "110.0.0.0/8", "111.0.0.0/8", "112.0.0.0/8",
+                               "113.0.0.0/8", "114.0.0.0/8", "115.0.0.0/8", "116.0.0.0/8",
+                               "117.0.0.0/8", "118.0.0.0/8", "119.0.0.0/8", "120.0.0.0/8",
+                               "121.0.0.0/8", "122.0.0.0/8", "123.0.0.0/8", "124.0.0.0/8",
+                               "125.0.0.0/8", "126.0.0.0/8",
+                               "128.0.0.0/8", "129.0.0.0/8", "130.0.0.0/8", "131.0.0.0/8",
+                               "132.0.0.0/8", "133.0.0.0/8", "134.0.0.0/8", "135.0.0.0/8",
+                               "136.0.0.0/8", "137.0.0.0/8", "138.0.0.0/8", "139.0.0.0/8",
+                               "140.0.0.0/8", "141.0.0.0/8", "142.0.0.0/8", "143.0.0.0/8",
+                               "144.0.0.0/8", "145.0.0.0/8", "146.0.0.0/8", "147.0.0.0/8",
+                               "148.0.0.0/8", "149.0.0.0/8", "150.0.0.0/8",
+                               "173.0.0.0/8", "174.0.0.0/8", "175.0.0.0/8", "176.0.0.0/8",
+                               "177.0.0.0/8", "178.0.0.0/8", "179.0.0.0/8", "180.0.0.0/8",
+                               "181.0.0.0/8", "182.0.0.0/8", "183.0.0.0/8", "184.0.0.0/8",
+                               "185.0.0.0/8", "186.0.0.0/8", "187.0.0.0/8", "188.0.0.0/8",
+                               "189.0.0.0/8", "190.0.0.0/8",
+                               "200.0.0.0/8", "201.0.0.0/8", "202.0.0.0/8", "203.0.0.0/8",
+                               "204.0.0.0/8", "205.0.0.0/8", "206.0.0.0/8", "207.0.0.0/8",
+                               "208.0.0.0/8", "209.0.0.0/8", "210.0.0.0/8", "211.0.0.0/8",
+                               "212.0.0.0/8", "213.0.0.0/8", "214.0.0.0/8", "215.0.0.0/8",
+                               "216.0.0.0/8", "217.0.0.0/8", "218.0.0.0/8", "219.0.0.0/8",
+                               "220.0.0.0/8", "221.0.0.0/8", "222.0.0.0/8", "223.0.0.0/8"]
+
+    /// 段加速开启时，把常用 DNS 从隧道里排掉，避免「全收进来后 DNS 也被吞掉 → 整机解析不了」
+    static let dnsExcludes = ["223.5.5.5/32", "223.6.6.6/32", "119.29.29.29/32",
+                              "114.114.114.114/32", "180.76.76.76/32",
+                              "8.8.8.8/32", "1.1.1.1/32"]
+
+    @Published var status: NEVPNStatus = .invalid
     @Published var busy = false
-    /// 账号密码自检结果（nil = 还没测过）
+    @Published var lastError: String?
     @Published var probeOK: Bool? = nil
     @Published var probeMsg: String? = nil
-    /// 账号验证进行中（按钮显示「验证中…」）
-    @Published var probingNow = false
-    @Published var diagText: String? = nil
-    /// 是否拦截 IPv6（流量下防绕过）；UI 已隐藏，逻辑保留
-    @Published var blockV6: Bool = (UserDefaults.standard.object(forKey: "block_v6") as? Bool) ?? false {
-        didSet { UserDefaults.standard.set(blockV6, forKey: "block_v6") }
+    @Published var probing = false
+    /// 完整规则（含 down 下载域）
+    @Published var fullRules: Bool {
+        didSet { defaults.set(fullRules, forKey: Keys.fullRules) }
     }
-    private var probing = false
-    private var watchdog: DispatchWorkItem?
+    /// 段加速（把运营商整段收进隧道）
+    @Published var portSegmentsOn: Bool {
+        didSet { defaults.set(portSegmentsOn, forKey: Keys.segments) }
+    }
 
+    private enum Keys {
+        static let host = "socks_host"
+        static let port = "socks_port"
+        static let user = "socks_user"
+        static let pass = "socks_pass"
+        static let fullRules = "full_rules"
+        static let segments = "port_segments"
+        static let lastStatus = "last_status"
+    }
+
+    private let defaults = UserDefaults.standard
     private var manager: NETunnelProviderManager?
+    private var watchdog: DispatchWorkItem?
+    private var pollTimer: Timer?
 
     private init() {
+        fullRules = defaults.bool(forKey: Keys.fullRules)
+        portSegmentsOn = defaults.bool(forKey: Keys.segments)
+        // 冷启动先把上次的状态摆出来，界面不会先闪一下“未连接”
+        status = NEVPNStatus(rawValue: defaults.integer(forKey: Keys.lastStatus)) ?? .invalid
         NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange,
                                                object: nil, queue: .main) { [weak self] _ in
-            guard let self = self else { return }
-            let st = self.manager?.connection.status ?? .disconnected
-            self.status = st
-            if st == .connected {
-                self.watchdog?.cancel()
-                self.watchdog = nil
-                self.lastError = nil
-            }
-            if st == .disconnected {
-                let dbg = VPNManager.readTunnelDebug()
-                if !dbg.isEmpty { self.diagText = "隧道日志：\n" + dbg }
-            }
+            self?.pullStatus()
         }
         load()
     }
 
-    var isBusyState: Bool {
-        return status == .connected || status == .connecting || status == .reasserting || status == .disconnecting
+    // MARK: - 线路/账号
+
+    var host: String {
+        let v = (defaults.string(forKey: Keys.host) ?? "").trimmingCharacters(in: .whitespaces)
+        return v.isEmpty ? VPNManager.defaultHost : v
+    }
+    var port: Int {
+        let p = defaults.integer(forKey: Keys.port)
+        return (p > 0 && p < 65536) ? p : VPNManager.defaultPort
+    }
+    var user: String { defaults.string(forKey: Keys.user) ?? "" }
+    var pass: String { defaults.string(forKey: Keys.pass) ?? "" }
+
+    func saveEndpoint(host: String, port: Int, user: String, pass: String, segments: Bool) {
+        defaults.set(host.trimmingCharacters(in: .whitespaces), forKey: Keys.host)
+        defaults.set(port, forKey: Keys.port)
+        defaults.set(user.trimmingCharacters(in: .whitespaces), forKey: Keys.user)
+        defaults.set(pass, forKey: Keys.pass)
+        portSegmentsOn = segments
     }
 
-    var host: String { return VPNManager.defaultHost }
-    var port: Int { return VPNManager.defaultPort }
+    var domains: [String] { fullRules ? VPNManager.domainsFull : VPNManager.domainsLite }
+
+    // MARK: - 状态
+
+    var isOn: Bool { status == .connected || status == .reasserting }
+    var isBusyState: Bool {
+        status == .connecting || status == .disconnecting || status == .reasserting || busy
+    }
+
+    var statusTitle: String {
+        switch status {
+        case .connected: return "已连接 · 加速生效"
+        case .connecting: return "正在连接…"
+        case .reasserting: return "连接在恢复…"
+        case .disconnecting: return "正在断开…"
+        case .invalid: return "还没准备好"
+        default: return "未连接"
+        }
+    }
+
+    var statusHint: String {
+        switch status {
+        case .connected: return "名单流量已走服务器，其余流量照常直连"
+        case .connecting: return "正在和服务器握手，稍等两秒"
+        case .reasserting: return "网络切换后正在恢复隧道"
+        case .disconnecting: return "正在收尾"
+        default: return "点下面的按钮建立安全通道"
+        }
+    }
+
+    private func pullStatus() {
+        guard let m = manager else { return }
+        let st = m.connection.status
+        if st != status { status = st }
+        defaults.set(st.rawValue, forKey: Keys.lastStatus)
+        if st == .connected {
+            watchdog?.cancel(); watchdog = nil; lastError = nil
+        }
+        if st == .disconnected { busy = false }
+    }
+
+    /// 前台时每 2 秒对一次状态（状态通知偶尔会漏），切后台就停，省电
+    func beginPolling() {
+        endPolling()
+        pullStatus()
+        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.pullStatus()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        pollTimer = t
+    }
+
+    func endPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    /// 从后台回到前台：立刻对齐一次状态，不用等 2 秒轮询
+    func syncNow() {
+        load { [weak self] in self?.pullStatus() }
+    }
 
     // MARK: - 读取/创建配置
 
     func load(then done: (() -> Void)? = nil) {
-        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if let err = error { self.lastError = err.localizedDescription }
                 var found: NETunnelProviderManager?
                 if let list = managers {
                     for m in list {
@@ -78,11 +204,11 @@ final class VPNManager: ObservableObject {
                             break
                         }
                     }
-                    if found == nil, let first = list.first { found = first }
+                    if found == nil { found = list.first }
                 }
                 if found == nil { found = NETunnelProviderManager() }
                 self.manager = found
-                self.status = found?.connection.status ?? .disconnected
+                self.pullStatus()
                 done?()
             }
         }
@@ -91,17 +217,18 @@ final class VPNManager: ObservableObject {
     private func buildProtocol() -> NETunnelProviderProtocol {
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = VPNManager.providerBundleId
-        proto.serverAddress = VPNManager.defaultHost
-        let user = UserDefaults.standard.string(forKey: "socks_user") ?? ""
-        let pass = UserDefaults.standard.string(forKey: "socks_pass") ?? ""
+        proto.serverAddress = host
         var cfg: [String: Any] = [
-            "host": VPNManager.defaultHost,
-            "port": VPNManager.defaultPort,
+            "host": host,
+            "port": port,
             "user": user,
             "pass": pass,
-            "domains": VPNManager.defaultDomains.joined(separator: ","),
-            "blockv6": blockV6 ? "1" : "0"
+            "domains": domains.joined(separator: ",")
         ]
+        if portSegmentsOn {
+            cfg["ipranges"] = VPNManager.portSegments.joined(separator: ",")
+            cfg["excludes"] = VPNManager.dnsExcludes.joined(separator: ",")
+        }
         if !user.isEmpty { cfg["username"] = user }
         proto.providerConfiguration = cfg
         proto.username = user
@@ -110,18 +237,20 @@ final class VPNManager: ObservableObject {
 
     // MARK: - 连接
 
+    func toggle() {
+        if isOn || status == .connecting || status == .reasserting {
+            stop()
+        } else {
+            start()
+        }
+    }
+
     func start() {
         guard !busy else { return }
-        if status == .connecting || status == .reasserting { return }
-
-        // ① 本地先卡一道：没填账号密码直接说清楚，别让隧道白起一次
-        let user = UserDefaults.standard.string(forKey: "socks_user") ?? ""
-        let pass = UserDefaults.standard.string(forKey: "socks_pass") ?? ""
         if user.isEmpty || pass.isEmpty {
-            lastError = "先把账号和密码填上再连接"
+            lastError = "先在设置里填账号和密码"
             return
         }
-
         busy = true
         lastError = nil
         load { [weak self] in
@@ -138,23 +267,7 @@ final class VPNManager: ObservableObject {
                     }
                     m.loadFromPreferences { _ in
                         DispatchQueue.main.async {
-                            do {
-                                try m.connection.startVPNTunnel()
-                                self.armWatchdog()
-                            } catch {
-                                // 上一次的会话还挂着时系统会报 “already exists / 已在运行”，先停再重连一次
-                                self.lastError = error.localizedDescription
-                                m.connection.stopVPNTunnel()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                                    do {
-                                        try m.connection.startVPNTunnel()
-                                        self.armWatchdog()
-                                    } catch {
-                                        self.lastError = "连接没起来：\(error.localizedDescription)"
-                                    }
-                                }
-                            }
-                            self.busy = false
+                            self.startConnection(m)
                         }
                     }
                 }
@@ -162,157 +275,94 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    /// 14 秒还停在“正在连接”，说明服务器没接上，主动收掉并给提示
+    private func startConnection(_ m: NETunnelProviderManager) {
+        do {
+            try m.connection.startVPNTunnel()
+            armWatchdog()
+            busy = false
+        } catch {
+            // 上一次会话还挂着时系统会报已经存在：先停再起一次
+            m.connection.stopVPNTunnel()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                do {
+                    try m.connection.startVPNTunnel()
+                    self?.armWatchdog()
+                } catch {
+                    self?.lastError = "连接没起来：\(error.localizedDescription)"
+                }
+                self?.busy = false
+            }
+        }
+    }
+
+    /// 16 秒还停在“正在连接”，说明服务器没接上，主动收掉并给提示
     private func armWatchdog() {
         watchdog?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            if self.status == .connecting || self.status == .reasserting || self.status == .disconnected {
+            if self.status == .connecting || self.status == .reasserting || self.status == .invalid {
                 self.lastError = "服务器没有响应，已自动断开，点一下重连试试"
                 self.manager?.connection.stopVPNTunnel()
-                self.probeOK = nil
             }
         }
         watchdog = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 14, execute: w)
-        // 连接发起后 3.5 秒自动抓一次诊断：连着就问扩展，没连上就读扩展留下的启动日志
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
-            self?.fetchDiag(retry: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 16, execute: w)
+    }
+
+    func stop() {
+        busy = true
+        manager?.connection.stopVPNTunnel()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.busy = false
+            self?.pullStatus()
         }
     }
 
-    /// 在 App 里直接跟服务器握手，验证「账号密码 + 线路是否真的通」
-    /// 最多试两遍，避免手机网络抖动误报；结果用弹窗给，并区分当前是否已连接
+    // MARK: - 验证账号（App 内直接和服务器握手）
+
     func testCredentials() {
         guard !probing else { return }
-        let user = (UserDefaults.standard.string(forKey: "socks_user") ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let pass = UserDefaults.standard.string(forKey: "socks_pass") ?? ""
         if user.isEmpty || pass.isEmpty {
             probeOK = false
             probeMsg = "账号和密码都要填"
-            showProbeResult(ok: false, detail: "账号或密码没填：先把账号、密码都填上")
             return
         }
         probing = true
-        probingNow = true
         probeOK = nil
         probeMsg = "正在验证…"
-        DispatchQueue.global(qos: .userInitiated).async {
+        let h = host, p = UInt16(port), u = user, pw = pass
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var last = SocksProbe.Result(ok: false, detail: "验证没跑起来")
             for attempt in 1...2 {
-                last = SocksProbe.run(host: VPNManager.defaultHost,
-                                      port: UInt16(VPNManager.defaultPort),
-                                      user: user, pass: pass)
+                last = SocksProbe.run(host: h, port: p, user: u, pass: pw)
                 if last.ok { break }
                 if attempt == 1 { Thread.sleep(forTimeInterval: 0.8) }
             }
             DispatchQueue.main.async {
-                self.probing = false
-                self.probingNow = false
-                self.probeOK = last.ok
-                self.probeMsg = last.detail
-                self.showProbeResult(ok: last.ok, detail: last.detail)
+                self?.probing = false
+                self?.probeOK = last.ok
+                self?.probeMsg = last.detail
             }
         }
     }
 
-    /// 验证结果弹窗：已连接 / 未连接给不同提示
-    private func showProbeResult(ok: Bool, detail: String) {
-        let connected = (status == .connected)
-        var lines: [String] = [detail]
-        if ok {
-            lines.append(connected
-                ? "当前已连接，线路已通，现在可以开游戏。"
-                : "账号已验证通过；点「一键连接」，显示已连接后再开游戏。")
-        } else {
-            lines.append(connected
-                ? "当前显示已连接，但这条线路验证没过：先断开，检查账号密码和网络后重新验证。"
-                : "检查网络是否正常、账号密码有没有填错，然后重新点「验证账号」。")
-        }
-        let title = ok ? "✅ 验证成功" : "❌ 验证失败"
-        DispatchQueue.main.async {
-            guard let top = VPNManager.topViewController() else { return }
-            let alert = UIAlertController(title: title,
-                                          message: lines.joined(separator: "\n\n"),
-                                          preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "知道了", style: .default))
-            top.present(alert, animated: true)
-        }
-    }
+    // MARK: - 证书
 
-    func stop() {
-        manager?.connection.stopVPNTunnel()
-    }
-
-
-    /// 向隧道要一份诊断：收了几个 IP、解析几条、最近代理了谁
-    func fetchDiag(retry: Bool = true) {
-        guard let session = manager?.connection as? NETunnelProviderSession else {
-            diagText = "隧道还没起来"
+    /// 起本地 HTTP 把包里的证书交给 Safari 安装
+    func openCertInstall() {
+        guard CertWebServer.shared.loadCert() != nil else {
+            lastError = "包里没找到证书文件"
             return
         }
-        if status != .connected {
-            let dbg = VPNManager.readTunnelDebug()
-            if !dbg.isEmpty { diagText = "隧道日志：\n" + dbg; return }
-        }
-        if diagText == nil { diagText = "读取中…" }
-        var replied = false
         do {
-            try session.sendProviderMessage(Data("diag".utf8)) { [weak self] data in
-                replied = true
-                DispatchQueue.main.async {
-                    if let d = data, let s = String(data: d, encoding: .utf8) {
-                        self?.diagText = s
-                    } else {
-                        self?.diagText = "扩展没回数据，再点一次刷新"
-                    }
-                }
+            let p = try CertWebServer.shared.start()
+            guard p != 0, let url = URL(string: "http://127.0.0.1:\(p)/sxm666.cer") else {
+                lastError = "证书服务没起来"
+                return
             }
+            UIApplication.shared.open(url)
         } catch {
-            diagText = "读取失败：\(error.localizedDescription)"
-            return
+            lastError = "证书服务没起来：\(error.localizedDescription)"
         }
-        // 扩展偶尔第一次不回，1.5 秒后自动再问一次
-        if retry {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                if !replied { self?.fetchDiag(retry: false) }
-            }
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                if !replied, self?.diagText == "读取中…" {
-                    self?.diagText = "扩展没回应：确认 VPN 是「已连接」再点刷新"
-                }
-            }
-        }
-    }
-
-    /// 读扩展留下的启动日志：先看 App Group 共享偏好，读不到就扫扩展容器 tmp 文件
-    static func readTunnelDebug() -> String {
-        if let s = UserDefaults(suiteName: "group.com.hetaoA.vpn")?.string(forKey: "tunnel_dbg"), !s.isEmpty {
-            return s
-        }
-        var out = ""
-        let fm = FileManager.default
-        for base in ["/private/var/mobile/Containers/Data/PluginKitPlugin",
-                     "/private/var/containers/Data/PluginKitPlugin"] {
-            guard let dirs = try? fm.contentsOfDirectory(atPath: base) else { continue }
-            for d in dirs {
-                let p = base + "/" + d + "/tmp/sc_dbg.txt"
-                if let s = try? String(contentsOfFile: p, encoding: .utf8), !s.isEmpty {
-                    out += "[\(d.prefix(8))]\n" + s
-                }
-            }
-        }
-        return out
-    }
-
-    static func topViewController() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let win = scenes.flatMap { $0.windows }.first { $0.isKeyWindow } ?? scenes.first?.windows.first
-        var vc = win?.rootViewController
-        while let presented = vc?.presentedViewController { vc = presented }
-        return vc
     }
 }
-
