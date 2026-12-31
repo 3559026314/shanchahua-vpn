@@ -47,6 +47,46 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ]
 
 
+    /// 物理网卡的接口序号（en0 / pdp_ip0）。全段接管时，扩展自己开出去的直连 socket
+    /// 必须绑在物理网卡上，否则它的目标地址也在隧道路由里，会被系统又送回本隧道形成回环。
+    static var bindIf: Int32 = -1
+
+    static func physicalInterfaceIndex() -> Int32 {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return -1 }
+        defer { freeifaddrs(first) }
+        var best: Int32 = -1
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = cur {
+            let name = String(cString: p.pointee.ifa_name)
+            let flags = Int32(bitPattern: p.pointee.ifa_flags)
+            let up = (flags & IFF_UP) != 0
+            let loopback = (flags & IFF_LOOPBACK) != 0
+            let hasV4 = p.pointee.ifa_addr?.pointee.sa_family == sa_family_t(AF_INET)
+            if up && !loopback && hasV4
+                && !name.hasPrefix("utun") && !name.hasPrefix("ipsec")
+                && !name.hasPrefix("lo") && !name.hasPrefix("gif") && !name.hasPrefix("stf") {
+                let idx = Int32(if_nametoindex(p.pointee.ifa_name))
+                if idx > 0 {
+                    if name.hasPrefix("en") || name.hasPrefix("pdp_ip") { return idx }
+                    if best < 0 { best = idx }
+                }
+            }
+            cur = p.pointee.ifa_next
+        }
+        return best
+    }
+
+    /// 把 socket 绑到物理网卡（失败就忽略，不阻塞连接）
+    static func bindPhysical(_ s: Int32) {
+        // 以前 bindIf 从来没被赋值过，绑了个 -1，等于没绑；这里按需现查一次，
+        // Wi-Fi 切蜂窝后序号会变，所以每次绑定前都重查（开销只有一次 getifaddrs）。
+        bindIf = physicalInterfaceIndex()
+        guard bindIf > 0 else { return }
+        var idx = bindIf
+        _ = setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<Int32>.size))
+    }
+
     static func mask(for prefix: Int) -> String {
         var v: UInt32 = prefix == 0 ? 0 : ~UInt32(0) << (32 - prefix)
         var parts: [String] = []
@@ -320,26 +360,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let ips = routed
         routeLock.unlock()
 
-        // 回到 6.1.10 那版（实测百度、ifeng 都正常）的路由形态：
-        // 只把「名单域名解析出的 IP」＋「17500 会出现的运营商整段」收进隧道，
-        // 别的流量根本不进隧道（系统按原路走）。
-        // 全段 0.0.0.0/1 + 128.0.0.0/1 试过了：自建栈给普通流量做直连时，自己的出口
-        // 会又被路由回本隧道形成回环，结果整机什么都打不开，所以不能这么做。
-        var includes: [NEIPv4Route] = []
-        for cidr in PacketTunnelProvider.bulkRoutes {
-            let seg = cidr.split(separator: "/")
-            if seg.count == 2, let prefix = Int(seg[1]) {
-                includes.append(NEIPv4Route(destinationAddress: String(seg[0]),
-                                            subnetMask: PacketTunnelProvider.mask(for: prefix)))
-            }
-        }
-        // 名单域名解析出的 /32 一并保留
-        for ip in ips where ip.contains(".") {
-            includes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
-        }
-        v4.includedRoutes = includes
-        // 服务器自己绝不进隧道，否则连服务器这一步会被自己吞掉
-        v4.excludedRoutes = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
+        // 全量接管 IPv4（0.0.0.0/1 + 128.0.0.0/1 合起来就是 0～255 全部地址）：
+        // 这样任意 IP 的 17500 都会落进本隧道，再按端口决定走服务器还是代连。
+        // 全段接管后，我们自己的直连 socket 必须绑物理网卡（见 Relay.connectDirect），
+        // 否则会被自己的路由送回隧道形成回环 → 整机打不开。
+        v4.includedRoutes = [
+            NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
+            NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")
+        ]
+        _ = ips
+        _ = PacketTunnelProvider.bulkRoutes
+        // 排除：服务器自己（绝不能被自己吞掉）、本隧道子网、回环、链路本地、多播/广播，
+        // 以及三段内网（路由器/DNS/投屏/打印机必须走原生，否则家里设备全废；
+        // 真实的 17500 目标全在公网段 101/117/183/223/61/39/116，已被全量覆盖）。
+        v4.excludedRoutes = [
+            NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255"),
+            NEIPv4Route(destinationAddress: "10.8.0.0", subnetMask: "255.255.255.0"),
+            NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
+            NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+            NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+            NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+            NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
+            NEIPv4Route(destinationAddress: "224.0.0.0", subnetMask: "240.0.0.0"),
+            NEIPv4Route(destinationAddress: "255.255.255.255", subnetMask: "255.255.255.255")
+        ]
         settings.ipv4Settings = v4
 
         // 把 IPv6 关进隧道并丢弃：手机一旦有 IPv6 就会优先走 IPv6（百度有 AAAA），
@@ -377,7 +421,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startHev() {
         Socks5Router.shared.stop()
         hevExitInfo = "未启用（走 packetFlow + Relay，同 6.0.3）"
-        TunnelLog.add("转发：packetFlow + Relay（名单IP+17500段接管，17500 走服务器，其余不进隧道）")
+        TunnelLog.add("转发：packetFlow + Relay（全IP接管，任意地址:17500 走服务器，其余绑网卡直连）")
         readLoop()
     }
 
@@ -400,10 +444,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             udpDropped += 1
             if end >= ihl + 4 {
                 let dport = UInt16(b[ihl + 2]) << 8 | UInt16(b[ihl + 3])
-                if dport == 53 {
-                    forwardUDP(b, ihl, end, srcIP, dstIP)
-                } else if dport == 443 || dport == 80 || dport == 853 {
+                if dport == 443 || dport == 80 || dport == 853 {
+                    // 这些走 UDP 的多半是 QUIC，直接给“不可达”逼它退回 TCP，省得半死不活
                     sendICMPUnreachable(b, ihl, end, srcIP, dstIP)
+                } else {
+                    // 其余 UDP（DNS、游戏 17500 等）由我们绑物理网卡原样转发
+                    forwardUDP(b, ihl, end, srcIP, dstIP)
                 }
             }
         }
@@ -457,6 +503,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let s = socket(AF_INET, SOCK_DGRAM, 0)
         if s < 0 { return }
+        PacketTunnelProvider.bindPhysical(s)   // 全量接管：不绑物理网卡会回环
         var tv = timeval(tv_sec: 30, tv_usec: 0)
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         let rc = withUnsafePointer(to: &addr) {
@@ -506,6 +553,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard inet_pton(AF_INET, ipStr(dstIP), &addr.sin_addr) == 1 else { return }
         let s = socket(AF_INET, SOCK_DGRAM, 0)
         if s < 0 { return }
+        PacketTunnelProvider.bindPhysical(s)   // 同上，DNS 也必须从物理网卡直接发出
         var tv = timeval(tv_sec: 4, tv_usec: 0)
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         let rc = withUnsafePointer(to: &addr) {
@@ -932,6 +980,8 @@ final class Relay {
             var tv = timeval(tv_sec: 6, tv_usec: 0)
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            // 全量接管下必须绑物理网卡，否则直连包被自己的路由送回隧道 → 回环
+            PacketTunnelProvider.bindPhysical(s)
             if PacketTunnelProvider.tcpConnect(fd: s, host: host, port: serverPort) {
                 lock.lock()
                 fd = s
