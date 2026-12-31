@@ -1,4 +1,4 @@
-﻿import Foundation
+import Foundation
 import NetworkExtension
 import UIKit
 
@@ -7,8 +7,8 @@ import UIKit
 final class VPNManager: ObservableObject {
     static let shared = VPNManager()
 
-    static let providerBundleId = "com.hetaoA.vpn.tunnel"
-    static let defaultHost = "47.96.182.95"
+    static let providerBundleId = "com.shanchahua.vpn.tunnel"
+    static let defaultHost = "103.236.55.246"
     static let defaultPort = 1080
 
     /// 分流名单：只有这些域名的流量走服务器，其余全部直连
@@ -315,3 +315,4 @@ final class VPNManager: ObservableObject {
         return vc
     }
 }
+
