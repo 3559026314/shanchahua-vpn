@@ -343,7 +343,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         // DNS 固定成公共 IPv4 服务器，并已从隧道排除：
         // 解析完全走系统原生，杜绝「接管后 DNS 转发出错导致整机断网」
-        settings.dnsSettings = NEDNSSettings(servers: ["223.5.5.5", "119.29.29.29"])
+        // 不改系统 DNS：用路由器/系统自带的解析器（局域网地址已从隧道排除，解析走原生直连）。
+        // 以前写死 223.5.5.5 这类公共 DNS，一旦该网络不放行它们，整机就变成“能连上但什么域名都解析不出来”。
+        settings.dnsSettings = nil
         settings.mtu = 1400
         return settings
     }
@@ -360,8 +362,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - hev(lwIP) 引擎
 
-    /// 全量接管后由 hev 直接读写 NE 的 utun fd（不再用 packetFlow），
-    /// 所有 TCP/UDP 都会被它交给本地 Socks5Router，端口判断在那里做。
+    /// 主通道：hev 直接读写 utun fd；备通道：拿不到 fd 时改用 packetFlow + Relay。
+    /// 以前只起 hev，一旦它没抢到 fd（系统版本/安装方式一变就会发生），隧道里就没人读包，
+    /// 表现就是“显示已连接但整机断网”。现在加兜底，谁在读包至少有一个人在读。
     private func startHev() {
         let router = Socks5Router.shared
         router.upstreamHost = socksHost
@@ -380,7 +383,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let lp = router.start()
         TunnelLog.add("router start port=\(lp)")
         if lp == 0 {
-            hevExitInfo = "router 起不来(port=0)"
+            hevExitInfo = "router 起不来(port=0)，改用 Relay"
+            readLoop()
             return
         }
         NSLog("Socks5Router 监听 127.0.0.1:\(lp)")
@@ -412,8 +416,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let info = "退出 code=\(code) 跑了\(String(format: "%.2f", dt))s fd=\(HevTunnel.lastFD)"
             TunnelLog.add("hev " + info)
             NSLog("hev 退出 code=\(code) 运行 \(Int(dt))s")
-            // 诊断版：不再自动断开，保持连接好让 App 能通过 sendProviderMessage 读到状态
             DispatchQueue.main.async { self?.hevExitInfo = info }
+        }
+
+        // 6 秒后还在跑但一直没拿到 fd → 说明没人读包，切到 Relay 兜底
+        DispatchQueue.global().asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let self = self, self.running else { return }
+            if HevTunnel.lastFD < 0 {
+                TunnelLog.add("hev 未拿到 fd，启用 Relay 兜底")
+                self.readLoop()
+            }
         }
     }
 
