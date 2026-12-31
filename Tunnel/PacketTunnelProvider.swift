@@ -155,6 +155,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let udpFlowLock = NSLock()
     private var udpFlows: [String: UDPFlowBox] = [:]
     private var directHits = 0
+    private var loopDropped = 0
     private var v6Dropped = 0
     private var banned = 0
     private var recentHits: [String] = []
@@ -451,6 +452,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let proto = b[9]
         let srcIP = Array(b[12..<16])
         let dstIP = Array(b[16..<20])
+        // 自环保险：源地址就是本隧道地址(10.8.0.1)的包，是我们自己 socket 被路由送回来的，
+        // 一律丢弃，绝不能再当成一条新连接去转发一次（否则无限递归，CPU 打满、全部断流）。
+        if srcIP == [10, 8, 0, 1] { loopDropped += 1; return }
         if proto == 6 {
             handleTCP(b, ihl, end, srcIP, dstIP)
         } else if proto == 17 {
@@ -515,6 +519,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let s = socket(AF_INET, SOCK_DGRAM, 0)
         if s < 0 { return }
+        // UDP 出口同样要绑物理网卡，理由同上（UDP 也会被路由送回隧道）
+        PacketTunnelProvider.bindPhysical(s)
         var tv = timeval(tv_sec: 30, tv_usec: 0)
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         let rc = withUnsafePointer(to: &addr) {
@@ -564,6 +570,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard inet_pton(AF_INET, ipStr(dstIP), &addr.sin_addr) == 1 else { return }
         let s = socket(AF_INET, SOCK_DGRAM, 0)
         if s < 0 { return }
+        // UDP 出口同样要绑物理网卡，理由同上（UDP 也会被路由送回隧道）
+        PacketTunnelProvider.bindPhysical(s)
         var tv = timeval(tv_sec: 4, tv_usec: 0)
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         let rc = withUnsafePointer(to: &addr) {
@@ -741,6 +749,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - SOCKS5 / socket 工具
 
     static func tcpConnect(fd: Int32, host: String, port: UInt16) -> Bool {
+        // 出网 socket 必须钉在物理网卡上：目标地址落在本隧道的 includedRoutes 里，
+        // 不绑的话包会被系统按路由送回隧道，形成「自己连自己」的回环，整条隧道会被拖死。
+        PacketTunnelProvider.bindPhysical(fd)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
@@ -786,6 +797,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                              dstIP: [UInt8], dstPort: UInt16,
                              user: String, pass: String,
                              domain: String? = nil) -> Bool {
+        // 出网 socket 必须钉在物理网卡上：目标地址落在本隧道的 includedRoutes 里，
+        // 不绑的话包会被系统按路由送回隧道，形成「自己连自己」的回环，整条隧道会被拖死。
+        PacketTunnelProvider.bindPhysical(fd)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
