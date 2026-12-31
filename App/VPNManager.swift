@@ -11,8 +11,10 @@ final class VPNManager: ObservableObject {
     static let shared = VPNManager()
 
     /// 扩展的 bundle id 直接由主 App 推出来，避免两边写死写岔（以前就岔过）
+    /// 后缀用 .pt 而不是 .tunnel：老包（6.0.3 那套）扩展也占着 主id.tunnel，
+    /// 两个包同时装着时系统会挑错扩展，导致「连上了但名单域名全打不开」。
     static var providerBundleId: String {
-        return (Bundle.main.bundleIdentifier ?? "com.hetaoA.vpn") + ".tunnel"
+        return (Bundle.main.bundleIdentifier ?? "com.hetaoA.vpn") + ".pt"
     }
 
     /// 默认线路（可在设置里改）
@@ -156,8 +158,9 @@ final class VPNManager: ObservableObject {
                             break
                         }
                     }
-                    if found == nil { found = list.first }
                 }
+                // 找不到「自己这条」就新建，绝不复用别的包留下的 VPN 配置：
+                // 旧配置指向老扩展，复用会让系统启动老扩展，域名全哑。
                 if found == nil { found = NETunnelProviderManager() }
                 self.manager = found
                 self.pullStatus()
