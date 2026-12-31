@@ -373,42 +373,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         routeLock.lock()
         let ips = routed
         routeLock.unlock()
-        _ = ips
 
-        // 回到历史唯一验证「名单域名真能走服务器」的那套路由形态：全量接管 IPv4。
-        // 原因：只接管 /32 名单 IP 时，名单域名的连接在隧道里始终建不起来；
-        // 而全量接管时同一套 hev + 本地垫片 + 上游逻辑是实测通的。
-        // 分流判断还是在 Socks5Router 里做（按域名/IP 名单 → 走服务器，其余 → 直连），
-        // 所以「别的流量」只是经过隧道后立刻按原路直连出去，不会被送去服务器。
-        v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "0.0.0.0")]
-
-        // 上游服务器 + 公共 DNS 从隧道排除：它们必须直连，否则握手自己把自己套死。
-        var excluded = [NEIPv4Route(destinationAddress: socksHost, subnetMask: "255.255.255.255")]
-        for dns in PacketTunnelProvider.dnsServers {
-            excluded.append(NEIPv4Route(destinationAddress: dns, subnetMask: "255.255.255.255"))
-        }
-        // 局域网与保留段不进隧道
-        for cidr in ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-                     "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
-                     "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
-                     "224.0.0.0/4", "255.255.255.255/32"] {
-            let seg = cidr.split(separator: "/")
-            if seg.count == 2, let prefix = Int(seg[1]) {
-                excluded.append(NEIPv4Route(destinationAddress: String(seg[0]),
-                                            subnetMask: PacketTunnelProvider.mask(for: prefix)))
+        // 只把名单域名解析出来的 IP 拉进隧道（每条 /32）。
+        // 其它一切流量根本不进隧道，原路走系统自己的路由，和没开 VPN 一样。
+        // 隧道里不再有任何自写转发代码：直接由 hev（开源内核）连远端 socks5。
+        var includes: [NEIPv4Route] = []
+        for ip in ips where ip.contains(".") && ip != socksHost {
+            if !includes.contains(where: { $0.destinationAddress == ip }) {
+                includes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
             }
         }
-        v4.excludedRoutes = excluded
+        if includes.isEmpty {
+            includes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "0.0.0.0")]
+            TunnelLog.add("名单 IP 为空，退化成全量接管")
+        }
+        v4.includedRoutes = includes
+        v4.excludedRoutes = []
         settings.ipv4Settings = v4
 
-        // IPv6 一律不接管：v6 走系统原生直连，不掐死有 v6 的网络。
+        // IPv6 一律不接管：v6 走系统原生直连。
         settings.ipv6Settings = nil
         _ = blockV6
 
-        // DNS 固定成公共 IPv4 服务器，且已从隧道排除 → 解析走系统原生，不会整机断网。
-        settings.dnsSettings = NEDNSSettings(servers: PacketTunnelProvider.dnsServers)
+        // DNS 不动：继续用 Wi-Fi 自己的 DNS，避免接管 DNS 后整机解析出错。
+        settings.dnsSettings = nil
         settings.mtu = 1400
-        TunnelLog.add("下发路由：全量接管 + 排除 \(excluded.count) 条（名单走服务器，其余直连）")
+        TunnelLog.add("下发路由 \(includes.count) 条（只接管名单 IP，隧道内直达 socks5）")
         return settings
     }
 
@@ -424,56 +414,39 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - hev(lwIP) 引擎
 
-    /// 全量接管后由 hev 直接读写 NE 的 utun fd（不再用 packetFlow），
-    /// 所有 TCP/UDP 都会被它交给本地 Socks5Router，端口判断在那里做。
+    /// 隧道里不放任何自写转发：hev 内核直接读写 utun fd，并把名单流量
+    /// 用 SOCKS5 交到远端服务器（带账号密码）。这是 hev/Tun2SocksKit 的标准用法。
     private func startHev() {
-        let router = Socks5Router.shared
-        router.upstreamHost = socksHost
-        router.upstreamPort = socksPort
-        router.upstreamUser = socksUser
-        router.upstreamPass = socksPass
-        router.proxyPorts = PacketTunnelProvider.proxyPorts
-        var doms: [String] = []
-        for rule in domains {
-            var d = rule.trimmingCharacters(in: .whitespaces)
-            if d.hasPrefix("*.") { d = String(d.dropFirst(2)) }
-            if !d.isEmpty && !doms.contains(d) { doms.append(d) }
-        }
-        router.proxyDomains = doms
-        routeLock.lock()
-        let dmap = ipDomains
-        routeLock.unlock()
-        router.domainMap = dmap
-
-        let lp = router.start()
-        TunnelLog.add("router start port=\(lp)")
-        if lp == 0 {
-            hevExitInfo = "router 起不来(port=0)"
-            return
-        }
-        NSLog("Socks5Router 监听 127.0.0.1:\(lp)")
+        Socks5Router.shared.stop()
 
         let hevLog = TunnelLog.bestHevLog()
+        var authBlock = ""
+        if !socksUser.isEmpty {
+            authBlock = """
+              username: '\(socksUser)'
+              password: '\(socksPass)'
+            """
+        }
         let cfg = """
         tunnel:
           mtu: 1400
           icmp: 'off'
         socks5:
-          port: \(lp)
-          address: 127.0.0.1
+          port: \(socksPort)
+          address: \(socksHost)
           udp: 'off'
+        \(authBlock)
         misc:
           task-stack-size: 24576
-          tcp-buffer-size: 4096
-          max-session-count: 768
-          connect-timeout: 9000
-          read-write-timeout: 60000
+          tcp-buffer-size: 65536
+          max-session-count: 1024
+          connect-timeout: 8000
           log-file: stderr
           log-level: error
           limit-nofile: 65535
         """
 
-        TunnelLog.add("hev 启动 配置下发 port=\(lp) log=\(hevLog)")
+        TunnelLog.add("hev 直连 \(socksHost):\(socksPort) auth=\(socksUser.isEmpty ? 0 : 1) log=\(hevLog)")
 
         hevExitInfo = "启动中…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -487,7 +460,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 TunnelLog.add("hev " + info)
                 NSLog("hev 退出 code=\(code) 运行 \(Int(dt))s")
                 let bad = (code != 0) || (HevTunnel.lastFD < 0)
-                // 引擎异常退出会让「只有名单 IP 黑洞」：其它流量不受影响，所以必须自动拉起来
                 guard let self = self, self.running, bad, attempt < 3 else {
                     DispatchQueue.main.async { self?.hevExitInfo = info }
                     return
