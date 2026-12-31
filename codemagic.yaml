@@ -25,14 +25,6 @@ workflows:
           ldid -h 2>&1 | head -2 || echo "ldid missing"
           xcodebuild -version
 
-      - name: Fetch hev framework
-        script: |
-          set -e
-          mkdir -p Vendor
-          curl -fL -o /tmp/hev.zip "https://github.com/EbrahimTahernejad/Tun2SocksKit/releases/download/5.20.0/HevSocks5Tunnel.xcframework.zip"
-          unzip -q -o /tmp/hev.zip -d Vendor
-          ls -R Vendor | head -20
-
       - name: Generate Xcode project
         script: |
           set -e
@@ -49,9 +41,9 @@ workflows:
             build > /tmp/build.log 2>&1
           CODE=$?
           echo "=== build log tail ==="
-          tail -6 /tmp/build.log
+          tail -8 /tmp/build.log
           echo "=== errors begin ==="
-          grep -n "error:" /tmp/build.log | head -30
+          grep -n "error:" /tmp/build.log | head -40
           echo "=== errors end ==="
           exit $CODE
 
@@ -71,48 +63,8 @@ workflows:
           ldid -S"Tunnel/Tunnel.entitlements" "$EXE"
           rm -rf build/Payload/ShanChaHua.app/_CodeSignature
           rm -rf build/Payload/ShanChaHua.app/PlugIns/ShanChaHuaTunnel.appex/_CodeSignature
-          ditto -c -k --sequesterRsrc --keepParent build/Payload "build/heetoA-unsigned.ipa"
-          rm -rf thin && mkdir -p thin/Payload
-          cp -R build/Payload/ShanChaHua.app thin/Payload/
-          rm -f thin/Payload/ShanChaHua.app/*.pak thin/Payload/ShanChaHua.app/*.sav
-          (cd thin && zip -q -r -y ../thin-app.zip Payload)
-          ls -lh build/*.ipa thin-app.zip
+          ditto -c -k --sequesterRsrc --keepParent build/Payload "build/heitaoA-unsigned.ipa"
+          ls -lh build/*.ipa
 
     artifacts:
       - build/*.ipa
-      - thin-app.zip
-
-  patch-dylib:
-    name: Patch dylib
-    instance_type: mac_mini_m2
-    max_build_duration: 30
-    environment:
-      xcode: latest
-    scripts:
-      - name: Install ldid
-        script: |
-          set -e
-          brew install ldid || brew upgrade ldid || true
-          if ! command -v ldid >/dev/null 2>&1; then
-            curl -fL -o ldid_bin "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64" || true
-            chmod +x ldid_bin || true
-            mkdir -p /usr/local/bin && cp ldid_bin /usr/local/bin/ldid || true
-          fi
-          ldid -h 2>&1 | head -2 || true
-      - name: Build injection dylib
-        script: |
-          set -e
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "SDK=$SDK"
-          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
-            -isysroot "$SDK" -miphoneos-version-min=15.0 \
-            -framework Foundation -framework NetworkExtension \
-            -install_name @rpath/patch.dylib \
-            -o patch.dylib Inject/patch.m
-          file patch.dylib
-          ls -lh patch.dylib
-          nm -gU patch.dylib 2>/dev/null | head -5 || true
-          ldid -S patch.dylib || true
-          ls -lh patch.dylib
-    artifacts:
-      - patch.dylib
