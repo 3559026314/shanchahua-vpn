@@ -1,0 +1,17 @@
+{
+  "name": "黑桃A",
+  "description": "黑桃A 和平精英插件",
+  "packages": [
+    {
+      "id": "com.heitaoA.pubg",
+      "name": "黑桃A",
+      "version": "1.0",
+      "author": "335388717",
+      "description": "和平精英绘制（载入 libHeiTaoA.dylib）",
+      "section": "Apps",
+      "app": "com.tencent.tmgp.pubgmhd",
+      "prefs": [],
+      "script": "dlopen(\"tmp/libHeiTaoA.dylib\");"
+    }
+  ]
+}
