@@ -1,0 +1,73 @@
+workflows:
+  ios-unsigned:
+    name: iOS Unsigned (TrollStore)
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: latest
+    cache:
+      cache_paths:
+        - ~/Library/Caches/Homebrew
+    scripts:
+      - name: Install tooling
+        script: |
+          set -e
+          brew install xcodegen || brew upgrade xcodegen || true
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid || true
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            curl -fL -o ldid_bin "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64" || true
+            chmod +x ldid_bin || true
+            mkdir -p /usr/local/bin && cp ldid_bin /usr/local/bin/ldid || true
+          fi
+          command -v xcodegen
+          ldid -h 2>&1 | head -2 || echo "ldid missing"
+          xcodebuild -version
+
+      - name: Generate Xcode project
+        script: |
+          set -e
+          xcodegen generate
+          ls -1
+
+      - name: Build unsigned
+        script: |
+          set +e
+          mkdir -p build
+          xcodebuild -project ShanChaHua.xcodeproj -scheme ShanChaHua \
+            -configuration Release -sdk iphoneos -destination "generic/platform=iOS" \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build > build/build.log 2>&1
+          CODE=$?
+          echo "=== build log tail ==="
+          tail -30 build/build.log
+          echo "=== errors begin ==="
+          grep -n "error:" build/build.log | head -60
+          echo "=== errors end ==="
+          exit $CODE
+
+      - name: ldid sign and package
+        script: |
+          set -e
+          APP="build/dd/Build/Products/Release-iphoneos/ShanChaHua.app"
+          test -d "$APP"
+          rm -rf build/Payload && mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          MAIN="build/Payload/ShanChaHua.app/ShanChaHua"
+          EXE="build/Payload/ShanChaHua.app/PlugIns/ShanChaHuaTunnel.appex/ShanChaHuaTunnel"
+          chmod +x "$MAIN"
+          ldid -S"App/App.entitlements" "$MAIN"
+          test -f "$EXE"
+          chmod +x "$EXE"
+          ldid -S"Tunnel/Tunnel.entitlements" "$EXE"
+          rm -rf build/Payload/ShanChaHua.app/_CodeSignature
+          rm -rf build/Payload/ShanChaHua.app/PlugIns/ShanChaHuaTunnel.appex/_CodeSignature
+          ditto -c -k --sequesterRsrc --keepParent build/Payload "build/shanchahua-621.ipa"
+          ls -lh build/*.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/Payload/ShanChaHua.app/Info.plist
+
+    artifacts:
+      - build/*.ipa
+      - build/*.log

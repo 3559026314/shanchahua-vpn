@@ -1,0 +1,277 @@
+﻿import Foundation
+import NetworkExtension
+import UIKit
+
+/// 全局 TUN 模式：用 NETunnelProviderManager 拉起 PacketTunnel 扩展，
+/// 账号密码通过 providerConfiguration 传给扩展。
+final class VPNManager: ObservableObject {
+    static let shared = VPNManager()
+
+    static let providerBundleId = "com.shanchahua.vpn.tunnel"
+    static let defaultHost = "103.236.55.246"
+    static let defaultPort = 1080
+
+    /// 分流名单：只有这些域名的流量走服务器，其余全部直连
+    static let defaultDomains = [
+        "www.sogou.com",
+        "nj.cschannel.anticheatexpert.com",
+        "down.anticheatexpert.com"
+    ]
+
+    @Published var status: NEVPNStatus = .disconnected
+    @Published var lastError: String?
+    @Published var busy = false
+    /// 账号密码自检结果（nil = 还没测过）
+    @Published var probeOK: Bool? = nil
+    @Published var probeMsg: String? = nil
+    /// App 内验证页（不跳系统浏览器）
+    @Published var showVerify = false
+    @Published var diagText: String? = nil
+    /// 是否拦截 IPv6（流量下防绕过）；UI 已隐藏，逻辑保留
+    @Published var blockV6: Bool = (UserDefaults.standard.object(forKey: "block_v6") as? Bool) ?? false {
+        didSet { UserDefaults.standard.set(blockV6, forKey: "block_v6") }
+    }
+    let verifyURL = URL(string: "https://www.sogou.com")!
+    private var probing = false
+    private var watchdog: DispatchWorkItem?
+
+    private var manager: NETunnelProviderManager?
+    private var askedVerify = false
+
+    private init() {
+        NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange,
+                                               object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            let st = self.manager?.connection.status ?? .disconnected
+            self.status = st
+            if st != .connected { self.askedVerify = false }
+            if st == .connected {
+                self.watchdog?.cancel()
+                self.watchdog = nil
+                self.lastError = nil
+                self.onConnected()
+            }
+        }
+        load()
+    }
+
+    var isBusyState: Bool {
+        return status == .connected || status == .connecting || status == .reasserting || status == .disconnecting
+    }
+
+    var host: String { return VPNManager.defaultHost }
+    var port: Int { return VPNManager.defaultPort }
+
+    // MARK: - 读取/创建配置
+
+    func load(then done: (() -> Void)? = nil) {
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let err = error { self.lastError = err.localizedDescription }
+                var found: NETunnelProviderManager?
+                if let list = managers {
+                    for m in list {
+                        if let p = m.protocolConfiguration as? NETunnelProviderProtocol,
+                           p.providerBundleIdentifier == VPNManager.providerBundleId {
+                            found = m
+                            break
+                        }
+                    }
+                    if found == nil, let first = list.first { found = first }
+                }
+                if found == nil { found = NETunnelProviderManager() }
+                self.manager = found
+                self.status = found?.connection.status ?? .disconnected
+                done?()
+            }
+        }
+    }
+
+    private func buildProtocol() -> NETunnelProviderProtocol {
+        let proto = NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = VPNManager.providerBundleId
+        proto.serverAddress = VPNManager.defaultHost
+        let user = UserDefaults.standard.string(forKey: "socks_user") ?? ""
+        let pass = UserDefaults.standard.string(forKey: "socks_pass") ?? ""
+        var cfg: [String: Any] = [
+            "host": VPNManager.defaultHost,
+            "port": VPNManager.defaultPort,
+            "user": user,
+            "pass": pass,
+            "domains": VPNManager.defaultDomains.joined(separator: ","),
+            "blockv6": blockV6 ? "1" : "0"
+        ]
+        if !user.isEmpty { cfg["username"] = user }
+        proto.providerConfiguration = cfg
+        proto.username = user
+        return proto
+    }
+
+    // MARK: - 连接
+
+    func start() {
+        guard !busy else { return }
+        if status == .connecting || status == .reasserting { return }
+
+        // ① 本地先卡一道：没填账号密码直接说清楚，别让隧道白起一次
+        let user = UserDefaults.standard.string(forKey: "socks_user") ?? ""
+        let pass = UserDefaults.standard.string(forKey: "socks_pass") ?? ""
+        if user.isEmpty || pass.isEmpty {
+            lastError = "先把账号和密码填上再连接"
+            return
+        }
+
+        busy = true
+        lastError = nil
+        load { [weak self] in
+            guard let self = self, let m = self.manager else { self?.busy = false; return }
+            m.protocolConfiguration = self.buildProtocol()
+            m.localizedDescription = "山茶花"
+            m.isEnabled = true
+            m.saveToPreferences { error in
+                DispatchQueue.main.async {
+                    if let error = error {
+                        self.lastError = error.localizedDescription
+                        self.busy = false
+                        return
+                    }
+                    m.loadFromPreferences { _ in
+                        DispatchQueue.main.async {
+                            do {
+                                try m.connection.startVPNTunnel()
+                                self.armWatchdog()
+                            } catch {
+                                // 上一次的会话还挂着时系统会报 “already exists / 已在运行”，先停再重连一次
+                                self.lastError = error.localizedDescription
+                                m.connection.stopVPNTunnel()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                                    do {
+                                        try m.connection.startVPNTunnel()
+                                        self.armWatchdog()
+                                    } catch {
+                                        self.lastError = "连接没起来：\(error.localizedDescription)"
+                                    }
+                                }
+                            }
+                            self.busy = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 14 秒还停在“正在连接”，说明服务器没接上，主动收掉并给提示
+    private func armWatchdog() {
+        watchdog?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if self.status == .connecting || self.status == .reasserting || self.status == .disconnected {
+                self.lastError = "服务器没有响应，已自动断开，点一下重连试试"
+                self.manager?.connection.stopVPNTunnel()
+                self.probeOK = nil
+            }
+        }
+        watchdog = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 14, execute: w)
+    }
+
+    /// 在 App 里直接跟服务器握手，验证账号密码（不改动当前连接）
+    func testCredentials() {
+        guard !probing else { return }
+        let user = UserDefaults.standard.string(forKey: "socks_user") ?? ""
+        let pass = UserDefaults.standard.string(forKey: "socks_pass") ?? ""
+        if user.isEmpty || pass.isEmpty {
+            probeOK = false
+            probeMsg = "账号和密码都要填"
+            return
+        }
+        probing = true
+        probeMsg = "正在验证…"
+        probeOK = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = SocksProbe.run(host: VPNManager.defaultHost,
+                                   port: UInt16(VPNManager.defaultPort),
+                                   user: user, pass: pass)
+            DispatchQueue.main.async {
+                self.probing = false
+                self.probeOK = r.ok
+                self.probeMsg = r.detail
+            }
+        }
+    }
+
+    func stop() {
+        manager?.connection.stopVPNTunnel()
+    }
+
+
+    /// 向隧道要一份诊断：收了几个 IP、解析几条、最近代理了谁
+    func fetchDiag(retry: Bool = true) {
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            diagText = "隧道还没起来"
+            return
+        }
+        if diagText == nil { diagText = "读取中…" }
+        var replied = false
+        do {
+            try session.sendProviderMessage(Data("diag".utf8)) { [weak self] data in
+                replied = true
+                DispatchQueue.main.async {
+                    if let d = data, let s = String(data: d, encoding: .utf8) {
+                        self?.diagText = s
+                    } else {
+                        self?.diagText = "扩展没回数据，再点一次刷新"
+                    }
+                }
+            }
+        } catch {
+            diagText = "读取失败：\(error.localizedDescription)"
+            return
+        }
+        // 扩展偶尔第一次不回，1.5 秒后自动再问一次
+        if retry {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                if !replied { self?.fetchDiag(retry: false) }
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                if !replied, self?.diagText == "读取中…" {
+                    self?.diagText = "扩展没回应：确认 VPN 是「已连接」再点刷新"
+                }
+            }
+        }
+    }
+
+    // MARK: - 连上后弹验证
+
+    private func onConnected() {
+        guard !askedVerify else { return }
+        askedVerify = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            self.askBaiduVerify()
+        }
+    }
+
+    func askBaiduVerify() {
+        guard let top = VPNManager.topViewController() else { return }
+        let alert = UIAlertController(title: "连接成功",
+                                      message: "加速已生效，是否打开验证页？",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "去验证", style: .default) { _ in
+            // App 内弹窗验证
+            self.showVerify = true
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        top.present(alert, animated: true)
+    }
+
+    static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let win = scenes.flatMap { $0.windows }.first { $0.isKeyWindow } ?? scenes.first?.windows.first
+        var vc = win?.rootViewController
+        while let presented = vc?.presentedViewController { vc = presented }
+        return vc
+    }
+}
