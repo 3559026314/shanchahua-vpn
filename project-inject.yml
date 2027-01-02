@@ -1,0 +1,42 @@
+name: ShanChaHuaInject
+options:
+  bundleIdPrefix: com.heitaoA
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: "NO"
+
+# 纯注入版：不带 Tunnel 扩展，签名要求最低，免费 Apple ID 也能签
+targets:
+  ShanChaHuaInject:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - "*.entitlements"
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shanchahua.inject
+        PRODUCT_NAME: ShanChaHuaInject
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/App-inject.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridging-Header.h
+
+schemes:
+  ShanChaHuaInject:
+    build:
+      targets:
+        ShanChaHuaInject: all
+    run:
+      config: Debug
+    archive:
+      config: Release
